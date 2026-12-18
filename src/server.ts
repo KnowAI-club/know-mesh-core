@@ -16,6 +16,8 @@ import type {
   ArtifactRef,
   ContextSlice,
   MeshAuditEvent,
+  NodeOutputEntry,
+  OutcomeCodeName,
   TaskDispatch,
   TaskGraph,
   TaskNode,
@@ -24,6 +26,7 @@ import { ArtifactCasStore } from './cas-store.ts';
 import { LeaseFenceAndWal } from './lease-fence.ts';
 import { SharedMemoryEngine } from './memory-engine.ts';
 import { DifcSecurityEngine, scrubSecrets } from './difc-security.ts';
+import type { PendingApprovalTicket } from './difc-security.ts';
 import { BanditUtilityRouter } from './bandit-router.ts';
 import {
   DeadlockAndYieldBroker,
@@ -59,8 +62,12 @@ interface GraphRunState {
   graph: TaskGraph;
   caller_plugin_id: string;
   caller_turn_id: string;
+  status: 'RUNNING' | 'COMPLETED' | 'FAILED';
   completedOutputs: Map<string, ArtifactRef>;
+  nodeOutputs: Map<string, NodeOutputEntry>;
+  waiters: Array<() => void>;
   dispatchedNodes: Set<string>;
+  failedPluginsByNode: Map<string, Set<string>>;
   nodeToAttempt: Map<string, string>;
   nodeToPlugin: Map<string, string>;
   // Maps clarification sub-attempt -> parent suspended attempt
@@ -81,9 +88,11 @@ export class ControlPlaneServer {
   graphs: Map<string, GraphRunState>;
   attemptToMeta: Map<string, { graphId: string; nodeId: string; pluginId: string; pillar: any; isClarification?: boolean }>;
   pendingApprovalGraphs: Map<string, { req: any; graph: TaskGraph }>;
+  subgraphWaiters: Map<string, { parentAttemptId: string; parentPluginId: string; continuationRef: ArtifactRef }>;
   watchers: Set<{ filterGraphId: string; call: grpc.ServerWritableStream<any, any> }>;
   auditHistory: MeshAuditEvent[];
   onWakePlugin?: (pluginId: string, seqNo: number, dispatch: TaskDispatch) => void;
+  watchdogTimer?: NodeJS.Timeout;
 
   boundTcpPort: number;
   boundUdsPath: string;
@@ -102,7 +111,10 @@ export class ControlPlaneServer {
     this.cas = new ArtifactCasStore(casDir);
     this.leaseWal = new LeaseFenceAndWal(this.db);
     this.memory = new SharedMemoryEngine(this.db);
-    this.security = new DifcSecurityEngine(options.sharedSecret ?? 'know-mesh-dev-secret');
+    this.security = new DifcSecurityEngine(options.sharedSecret ?? 'know-mesh-dev-secret', {
+      db: this.db,
+      keyDir: dbPath !== ':memory:' ? path.dirname(path.resolve(dbPath)) : undefined,
+    });
     this.router = new BanditUtilityRouter();
     this.broker = new DeadlockAndYieldBroker();
 
@@ -110,11 +122,15 @@ export class ControlPlaneServer {
     this.graphs = new Map();
     this.attemptToMeta = new Map();
     this.pendingApprovalGraphs = new Map();
+    this.subgraphWaiters = new Map();
     this.watchers = new Set();
     this.auditHistory = [];
     this.onWakePlugin = options.onWakePlugin;
     this.boundTcpPort = 0;
     this.boundUdsPath = '';
+
+    this.watchdogTimer = setInterval(() => this.runDeadlineWatchdog(), 1_000);
+    this.watchdogTimer.unref?.();
 
     this.server = new grpc.Server({
       'grpc.max_receive_message_length': WireLimits.MAX_DATA_FRAME_BYTES,
@@ -156,6 +172,7 @@ export class ControlPlaneServer {
       Handshake: (call: any, cb: any) => this.handleHandshake(call, cb),
       OpenControlStream: (call: any) => this.handleOpenControlStream(call),
       SubmitTaskGraph: (call: any, cb: any) => this.handleSubmitTaskGraph(call, cb),
+      AwaitTaskGraph: (call: any, cb: any) => this.handleAwaitTaskGraph(call, cb),
       ReportArtifactFeedback: (call: any, cb: any) => this.handleReportArtifactFeedback(call, cb),
     });
 
@@ -168,7 +185,9 @@ export class ControlPlaneServer {
       PutMemory: (call: any, cb: any) => this.handlePutMemory(call, cb),
       QueryMemory: (call: any, cb: any) => this.handleQueryMemory(call, cb),
       LinkMemory: (call: any, cb: any) => this.handleLinkMemory(call, cb),
+      ResolveMemoryConflict: (call: any, cb: any) => this.handleResolveMemoryConflict(call, cb),
       InspectRoutes: (call: any, cb: any) => this.handleInspectRoutes(call, cb),
+      ListApprovalTickets: (call: any, cb: any) => this.handleListApprovalTickets(call, cb),
       GrantStepUpApproval: (call: any, cb: any) => this.handleGrantStepUpApproval(call, cb),
       WatchMeshEvents: (call: any) => this.handleWatchMeshEvents(call),
     });
@@ -212,6 +231,20 @@ export class ControlPlaneServer {
   }
 
   async stop(): Promise<void> {
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = undefined;
+    }
+    for (const state of this.graphs.values()) {
+      const waiters = state.waiters.splice(0, state.waiters.length);
+      for (const wake of waiters) {
+        try {
+          wake();
+        } catch {
+          // ignore
+        }
+      }
+    }
     for (const s of this.activeStreams.values()) {
       if (s.heartbeatTimer) clearInterval(s.heartbeatTimer);
       if (s.rotateTimer) clearTimeout(s.rotateTimer);
@@ -500,6 +533,7 @@ export class ControlPlaneServer {
 
       if (!sinkCheck.allowed && sinkCheck.ticket) {
         this.pendingApprovalGraphs.set(sinkCheck.ticket.ticket_id, { req, graph });
+        this.security.savePendingGraph(sinkCheck.ticket.ticket_id, req, graph);
         this.emitAudit('APPROVAL', callerPlugin, graph.graph_id, sinkCheck.ticket.reason, {
           ticket_id: sinkCheck.ticket.ticket_id,
           taint_lineage: sinkCheck.ticket.taint_lineage,
@@ -567,13 +601,65 @@ export class ControlPlaneServer {
     return candidate;
   }
 
+  private handleAwaitTaskGraph(call: any, cb: any): void {
+    const req = call.request;
+    const graphId = req.graph_id || '';
+    const state = this.graphs.get(graphId);
+    if (!state) {
+      return cb(null, {
+        graph_id: graphId,
+        completed: false,
+        status: 'NOT_FOUND',
+        outputs: [],
+      });
+    }
+
+    const respond = () => {
+      cb(null, {
+        graph_id: graphId,
+        completed: state.status !== 'RUNNING',
+        status: state.status,
+        outputs: Array.from(state.nodeOutputs.values()),
+      });
+    };
+
+    if (state.status !== 'RUNNING') {
+      return respond();
+    }
+
+    const timeoutMs = Math.min(Number(req.timeout_ms) || 30_000, 120_000);
+    let settled = false;
+
+    const onDone = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      respond();
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const idx = state.waiters.indexOf(onDone);
+      if (idx >= 0) state.waiters.splice(idx, 1);
+      respond();
+    }, timeoutMs);
+    timer.unref?.();
+
+    state.waiters.push(onDone);
+  }
+
   private startGraphExecution(graph: TaskGraph, callerPluginId: string, callerTurnId: string): void {
     const state: GraphRunState = {
       graph,
       caller_plugin_id: callerPluginId,
       caller_turn_id: callerTurnId,
+      status: 'RUNNING',
       completedOutputs: new Map(),
+      nodeOutputs: new Map(),
+      waiters: [],
       dispatchedNodes: new Set(),
+      failedPluginsByNode: new Map(),
       nodeToAttempt: new Map(),
       nodeToPlugin: new Map(),
       clarifyWaiters: new Map(),
@@ -581,6 +667,201 @@ export class ControlPlaneServer {
     this.graphs.set(graph.graph_id, state);
     this.emitAudit('DAG', callerPluginId, graph.graph_id, `Started TaskGraph (${graph.nodes.length} nodes)`);
     this.scheduleReadyNodes(state);
+  }
+
+  private checkAndFinalizeGraph(state: GraphRunState): void {
+    if (state.status !== 'RUNNING') return;
+    const allTerminal = state.graph.nodes.every((n) => state.nodeOutputs.has(n.node_id));
+    if (!allTerminal) return;
+
+    const hasFailure = Array.from(state.nodeOutputs.values()).some(
+      (o) => o.outcome !== OutcomeCode.SUCCEEDED && o.outcome !== OutcomeCode.PARTIAL,
+    );
+    state.status = hasFailure ? 'FAILED' : 'COMPLETED';
+
+    this.emitAudit(
+      'DAG',
+      state.caller_plugin_id,
+      state.graph.graph_id,
+      `TaskGraph finalized (${state.status}, ${state.nodeOutputs.size}/${state.graph.nodes.length} outputs)`,
+    );
+
+    const waiters = state.waiters.splice(0, state.waiters.length);
+    for (const wake of waiters) {
+      try {
+        wake();
+      } catch {
+        // ignore
+      }
+    }
+
+    const subWaiter = this.subgraphWaiters.get(state.graph.graph_id);
+    if (subWaiter) {
+      this.subgraphWaiters.delete(state.graph.graph_id);
+      const parentAttempt = this.broker.getAttempt(subWaiter.parentAttemptId);
+      const newDeadline = Date.now() + 60_000;
+      if (parentAttempt) {
+        if (parentAttempt.waiting_on_plugin) {
+          this.broker.removeWaitEdge(parentAttempt.plugin_id, parentAttempt.waiting_on_plugin);
+          parentAttempt.waiting_on_plugin = undefined;
+        }
+        if (!parentAttempt.slot_held) {
+          parentAttempt.slot_held = true;
+          this.router.incrementInflight(subWaiter.parentPluginId);
+        }
+        parentAttempt.deadline_unix_ms = newDeadline;
+      }
+
+      const resolvedInputs: ContextSlice[] = [];
+      for (const entry of state.nodeOutputs.values()) {
+        if (entry.artifact) {
+          resolvedInputs.push({
+            artifact: entry.artifact,
+            role: `subgraph:${entry.node_id}`,
+            selector: '',
+          });
+        }
+      }
+
+      const resumePayload = {
+        seq_no: 0,
+        attempt_id: subWaiter.parentAttemptId,
+        continuation_state: subWaiter.continuationRef,
+        resolved_inputs: resolvedInputs,
+        remaining_clarify_rounds: Math.max(0, parentAttempt?.remaining_clarify_rounds ?? 1),
+        deadline_unix_ms: newDeadline,
+      };
+
+      this.leaseWal.enqueueOutbound(
+        subWaiter.parentPluginId,
+        `resume:${subWaiter.parentAttemptId}:subgraph:${state.graph.graph_id}`,
+        'resume',
+        resumePayload,
+      );
+      this.emitAudit(
+        'DAG',
+        subWaiter.parentPluginId,
+        state.graph.graph_id,
+        `TaskResume (subgraph join): delivered ${resolvedInputs.length} child output(s) from ${state.graph.graph_id} -> ${subWaiter.parentPluginId}`,
+      );
+      this.flushPendingWal(subWaiter.parentPluginId);
+    }
+  }
+
+  private failoverOrFailNode(
+    state: GraphRunState,
+    nodeId: string,
+    failedPluginId: string,
+    outcome: OutcomeCodeName,
+  ): void {
+    const node = state.graph.nodes.find((n) => n.node_id === nodeId);
+    if (!node) return;
+
+    if (!state.failedPluginsByNode.has(nodeId)) {
+      state.failedPluginsByNode.set(nodeId, new Set());
+    }
+    const excluded = state.failedPluginsByNode.get(nodeId)!;
+    excluded.add(failedPluginId);
+
+    if (node.explicit_plugin_id && excluded.has(node.explicit_plugin_id)) {
+      node.explicit_plugin_id = '';
+    }
+
+    const fallback = this.resolveNodeCandidate(node, excluded);
+    if (fallback) {
+      this.emitAudit(
+        'ROUTER',
+        failedPluginId,
+        state.graph.graph_id,
+        `Failover node '${nodeId}': ${failedPluginId} (${outcome}) -> ${fallback.plugin_id}`,
+      );
+      state.dispatchedNodes.delete(node.node_id);
+      node.explicit_plugin_id = fallback.plugin_id;
+      this.scheduleReadyNodes(state);
+      return;
+    }
+
+    state.nodeOutputs.set(nodeId, {
+      node_id: nodeId,
+      plugin_id: failedPluginId,
+      pillar: node.pillar,
+      outcome,
+    });
+    this.emitAudit(
+      'DAG',
+      failedPluginId,
+      state.graph.graph_id,
+      `Node '${nodeId}' failed (${outcome}); no healthy fallback plugin available`,
+    );
+
+    const edges = state.graph.edges ?? [];
+    const queue = [nodeId];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const e of edges) {
+        if (e.from_node === cur && !state.nodeOutputs.has(e.to_node) && !state.dispatchedNodes.has(e.to_node)) {
+          const downstream = state.graph.nodes.find((n) => n.node_id === e.to_node);
+          if (downstream) {
+            state.dispatchedNodes.add(downstream.node_id);
+            state.nodeOutputs.set(downstream.node_id, {
+              node_id: downstream.node_id,
+              plugin_id: '',
+              pillar: downstream.pillar,
+              outcome,
+            });
+            queue.push(downstream.node_id);
+          }
+        }
+      }
+    }
+
+    this.checkAndFinalizeGraph(state);
+  }
+
+  private runDeadlineWatchdog(): void {
+    const now = Date.now();
+    for (const attempt of Array.from(this.broker.attempts.values())) {
+      if (!attempt.slot_held) continue;
+      if (!attempt.deadline_unix_ms || now <= attempt.deadline_unix_ms) continue;
+
+      const stream = this.activeStreams.get(attempt.plugin_id);
+      if (stream) {
+        try {
+          stream.call.write({
+            lease_epoch: stream.lease_epoch,
+            cancel: {
+              attempt_id: attempt.attempt_id,
+              reason: `DEADLINE_EXCEEDED (deadline=${attempt.deadline_unix_ms}, now=${now})`,
+            },
+          });
+        } catch {
+          // ignore write error on closing stream
+        }
+      }
+
+      this.broker.completeAttempt(attempt.attempt_id);
+      this.router.decrementInflight(attempt.plugin_id);
+
+      const elapsedMs = Math.max(1, now - attempt.started_at_ms);
+      this.router.recordOutcome(
+        attempt.plugin_id,
+        attempt.pillar,
+        OutcomeCode.DEADLINE_EXCEEDED,
+        elapsedMs,
+      );
+
+      this.emitAudit(
+        'ROUTER',
+        attempt.plugin_id,
+        attempt.graph_id,
+        `Deadline watchdog expired attempt '${attempt.attempt_id}' on ${attempt.plugin_id} after ${elapsedMs}ms; triggering failover`,
+      );
+
+      const state = this.graphs.get(attempt.graph_id);
+      if (state) {
+        this.failoverOrFailNode(state, attempt.node_id, attempt.plugin_id, OutcomeCode.DEADLINE_EXCEEDED);
+      }
+    }
   }
 
   private scheduleReadyNodes(state: GraphRunState): void {
@@ -661,6 +942,7 @@ export class ControlPlaneServer {
         slot_held: true,
         remaining_clarify_rounds: 2,
         started_at_ms: Date.now(),
+        deadline_unix_ms: dispatch.deadline_unix_ms,
       });
       this.router.incrementInflight(candidate.plugin_id);
 
@@ -776,6 +1058,46 @@ export class ControlPlaneServer {
       );
       this.emitAudit('DAG', pluginId, attempt.graph_id, `TaskYield (${yld.slot_released ? 'slot released' : 'blocking'}): ${pluginId} -> ${targetPluginId}: "${q.question}"`);
       this.flushPendingWal(targetPluginId);
+    } else if (yld.subgraph) {
+      const childGraph: TaskGraph = yld.subgraph;
+      if (!childGraph.graph_id) {
+        childGraph.graph_id = `sub_${crypto.randomBytes(6).toString('hex')}`;
+      }
+      if (!childGraph.namespace) {
+        childGraph.namespace = state.graph.namespace || 'global';
+      }
+      if (!childGraph.deadline_unix_ms) {
+        childGraph.deadline_unix_ms = Date.now() + 60_000;
+      }
+
+      const validation = validateTaskDag(childGraph);
+      if (!validation.valid) {
+        const s = this.activeStreams.get(pluginId);
+        s?.call.write({
+          lease_epoch: s.lease_epoch,
+          error: {
+            code: 'INVALID_SUBGRAPH',
+            message: validation.error || 'Invalid TaskYield.subgraph DAG',
+            attempt_id: attempt.attempt_id,
+          },
+        });
+        return;
+      }
+
+      this.subgraphWaiters.set(childGraph.graph_id, {
+        parentAttemptId: attempt.attempt_id,
+        parentPluginId: pluginId,
+        continuationRef: yld.continuation_state,
+      });
+
+      this.emitAudit(
+        'DAG',
+        pluginId,
+        attempt.graph_id,
+        `TaskYield.subgraph fork: ${pluginId} spawned child graph '${childGraph.graph_id}' (${childGraph.nodes.length} nodes)`,
+      );
+
+      this.startGraphExecution(childGraph, pluginId, attempt.turn_id);
     }
   }
 
@@ -806,6 +1128,7 @@ export class ControlPlaneServer {
             parentAttempt.slot_held = true;
             this.router.incrementInflight(waiter.parentPluginId);
           }
+          parentAttempt.deadline_unix_ms = Date.now() + 60_000;
         }
 
         const resumePayload = {
@@ -814,7 +1137,7 @@ export class ControlPlaneServer {
           continuation_state: waiter.continuationRef,
           resolved_inputs: done.output ? [{ artifact: done.output, role: 'clarification_answer', selector: '' }] : [],
           remaining_clarify_rounds: Math.max(0, (parentAttempt?.remaining_clarify_rounds ?? 1) - 1),
-          deadline_unix_ms: Date.now() + 60_000,
+          deadline_unix_ms: parentAttempt?.deadline_unix_ms ?? Date.now() + 60_000,
         };
         this.leaseWal.enqueueOutbound(
           waiter.parentPluginId,
@@ -839,20 +1162,19 @@ export class ControlPlaneServer {
       if (done.output) {
         state.completedOutputs.set(meta.nodeId, done.output);
       }
+      state.nodeOutputs.set(meta.nodeId, {
+        node_id: meta.nodeId,
+        plugin_id: pluginId,
+        pillar: meta.pillar,
+        outcome: done.outcome || OutcomeCode.SUCCEEDED,
+        artifact: done.output || undefined,
+      });
       this.emitAudit('DAG', pluginId, meta.graphId, `Node '${meta.nodeId}' completed (${done.outcome}) by ${pluginId}`);
       this.scheduleReadyNodes(state);
+      this.checkAndFinalizeGraph(state);
     } else {
       this.emitAudit('ROUTER', pluginId, meta.graphId, `Node '${meta.nodeId}' failed (${done.outcome}) on ${pluginId}; attempting failover`);
-      // Automatic failover to next ranked candidate excluding failed plugin
-      const node = state.graph.nodes.find((n) => n.node_id === meta.nodeId);
-      if (node) {
-        const fallback = this.resolveNodeCandidate(node, new Set([pluginId]));
-        if (fallback) {
-          state.dispatchedNodes.delete(node.node_id);
-          node.explicit_plugin_id = fallback.plugin_id;
-          this.scheduleReadyNodes(state);
-        }
-      }
+      this.failoverOrFailNode(state, meta.nodeId, pluginId, done.outcome || OutcomeCode.REFUSED_CAPABILITY);
     }
   }
 
@@ -1014,6 +1336,27 @@ export class ControlPlaneServer {
     }
   }
 
+  private handleResolveMemoryConflict(call: any, cb: any): void {
+    const req = call.request;
+    try {
+      const record = this.memory.resolveConflict(
+        req.winning_memory_id,
+        req.losing_memory_id || '',
+        req.plugin_id || 'human-resolver',
+        req.resolution_note || '',
+      );
+      this.emitAudit(
+        'MEMORY',
+        req.plugin_id || 'human-resolver',
+        '',
+        `Resolved memory conflict: winner=${req.winning_memory_id}, loser=${req.losing_memory_id || 'none'}${req.resolution_note ? ` (${req.resolution_note})` : ''}`,
+      );
+      cb(null, record);
+    } catch (err: any) {
+      cb({ code: err.grpcCode ?? grpc.status.INVALID_ARGUMENT, message: err.message });
+    }
+  }
+
   private handleInspectRoutes(call: any, cb: any): void {
     const req = call.request;
     const candidates = this.router.rankCandidates({
@@ -1025,6 +1368,42 @@ export class ControlPlaneServer {
     cb(null, { candidates });
   }
 
+  private handleListApprovalTickets(call: any, cb: any): void {
+    const req = call.request;
+    const tickets = this.security.listTickets(Boolean(req?.include_resolved));
+    cb(null, { tickets });
+  }
+
+  resumeApprovalFromAdmin(
+    ticketId: string,
+    approved: boolean,
+    note = '',
+  ): { ok: boolean; ticket: PendingApprovalTicket; resumedGraphId?: string } {
+    const sig = this.security.signStepUpTicket(ticketId, approved);
+    const ticket = this.security.resolveTicket(ticketId, approved, sig);
+    const pending = this.pendingApprovalGraphs.get(ticketId) ?? this.security.loadPendingGraph(ticketId);
+    this.pendingApprovalGraphs.delete(ticketId);
+    this.security.deletePendingGraph(ticketId);
+
+    this.emitAudit(
+      'APPROVAL',
+      'mission-control-admin',
+      ticket.graph_id,
+      `Admin Step-Up Ticket ${ticket.ticket_id} ${ticket.approved ? 'APPROVED (Ed25519 signed)' : 'REJECTED'}: ${note}`,
+    );
+
+    if (ticket.approved && pending) {
+      this.startGraphExecution(
+        pending.graph,
+        pending.req?.caller_plugin_id || ticket.caller_plugin_id || 'user-cli',
+        ticket.turn_id,
+      );
+      return { ok: true, ticket, resumedGraphId: pending.graph.graph_id };
+    }
+
+    return { ok: true, ticket };
+  }
+
   private handleGrantStepUpApproval(call: any, cb: any): void {
     const req = call.request;
     try {
@@ -1032,8 +1411,9 @@ export class ControlPlaneServer {
         ? req.ed25519_signature
         : Buffer.from(req.ed25519_signature || []);
       const ticket = this.security.resolveTicket(req.ticket_id, Boolean(req.approved), sig);
-      const pending = this.pendingApprovalGraphs.get(req.ticket_id);
+      const pending = this.pendingApprovalGraphs.get(req.ticket_id) ?? this.security.loadPendingGraph(req.ticket_id);
       this.pendingApprovalGraphs.delete(req.ticket_id);
+      this.security.deletePendingGraph(req.ticket_id);
 
       this.emitAudit(
         'APPROVAL',
@@ -1043,7 +1423,11 @@ export class ControlPlaneServer {
       );
 
       if (ticket.approved && pending) {
-        this.startGraphExecution(pending.graph, pending.req.caller_plugin_id || 'user-cli', ticket.turn_id);
+        this.startGraphExecution(
+          pending.graph,
+          pending.req?.caller_plugin_id || ticket.caller_plugin_id || 'user-cli',
+          ticket.turn_id,
+        );
       }
 
       cb(null, { ok: true, message: ticket.approved ? 'Approved and resumed graph' : 'Rejected' });

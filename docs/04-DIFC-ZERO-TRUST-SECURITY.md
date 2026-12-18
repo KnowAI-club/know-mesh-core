@@ -1,7 +1,7 @@
 # Component 04: Zero-Trust DIFC Taint & Ed25519 Security Engine (`DifcSecurityEngine`)
 
 - **File:** `packages/core/src/difc-security.ts`
-- **gRPC Endpoints Guarded:** `Handshake`, `PutMemory`, `QueryMemory`, `SubmitTaskGraph`, `GrantStepUpApproval`
+- **gRPC Endpoints Guarded:** `Handshake`, `PutMemory`, `QueryMemory`, `SubmitTaskGraph`, `ListApprovalTickets`, `GrantStepUpApproval`
 - **24/7 Cloud Role:** Prevents **Cross-Agent Confused Deputy** / Indirect Prompt Injection attacks (e.g., untrusted X/web content scraped by `grok-bot` hijacking `claude-duet` shell execution or `meta-muse` publishing while the user is asleep) and blocks secret/code exfiltration.
 
 ---
@@ -35,4 +35,8 @@ Clients **cannot** declare whether a call mutates external state. Every `target_
    - **On `SubmitTaskGraph` / Sink Gate (`evaluateSinkExecution`):**
      - **Exfiltration Check:** If `(turn.conf_mask & ~policy.allowed_egress_conf_mask) != 0`, hard-denies with `CONFIDENTIALITY_EGRESS_VIOLATION` (cannot be bypassed).
      - **Integrity Check:** If `effect_class >= EFFECT_EXTERNAL_MUTATION` and `turn.integrity_rank < policy.min_required_integrity`, blocks execution and mints a `PendingApprovalTicket` containing the full `taint_lineage[]`.
-5. **Headless Ed25519 Step-Up Approval (`GrantStepUpApproval`):** Verifies an Ed25519 signature over `<ticket_id>|<payload_digest>|APPROVE` (submitted from mobile browser UI or remote CLI), promotes `turn.integrity_rank` to `INTEGRITY_USER_VERIFIED`, and unlocks the paused task graph.
+5. **Headless Ed25519 Step-Up Approval (`GrantStepUpApproval` / `ListApprovalTickets`):** Verifies an Ed25519 signature over `<ticket_id>|<payload_digest>|APPROVE` (submitted from mobile browser UI or remote CLI), promotes `turn.integrity_rank` to `INTEGRITY_USER_VERIFIED`, and unlocks the paused task graph.
+6. **Persistent Ed25519 Keypair & SQLite-Persisted Approval Tickets (24/7 Restart Durability):**
+   - Constructor signature: `new DifcSecurityEngine(sharedSecret, { db?: DatabaseSync; keyDir?: string })`.
+   - When `keyDir` is provided (automatically derived from `path.dirname(dbPath)` for file-backed SQLite), `ed25519_private.pem` (`0o600`) and `ed25519_public.pem` (`0o644`) are persisted to disk and reloaded on startup so mobile/CLI approval keys survive container restarts.
+   - When `db` is provided, creates SQLite table `approval_tickets` storing every minted ticket, its `taint_lineage_json`, `payload_digest`, serialized paused `{ req_json, graph_json }` (`savePendingGraph` / `loadPendingGraph` / `deletePendingGraph`), and `resolved`/`approved` state. All tickets and unresolved paused graphs are reloaded on startup, and `listTickets(includeResolved)` serves `MemoryGovernanceService.ListApprovalTickets`.

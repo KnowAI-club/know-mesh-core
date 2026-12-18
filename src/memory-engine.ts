@@ -697,6 +697,90 @@ export class SharedMemoryEngine {
       .run(fromId, toId, relation, authorPlugin, Date.now());
   }
 
+  resolveConflict(
+    winningMemoryId: string,
+    losingMemoryId: string,
+    actorPlugin: string,
+    note = '',
+  ): MemoryRecord {
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const winner = this.db
+        .prepare('SELECT * FROM canonical_memories WHERE memory_id = ?')
+        .get(winningMemoryId) as any;
+
+      if (!winner) {
+        const err = new Error(`NOT_FOUND: winning memory_id '${winningMemoryId}' does not exist`);
+        (err as any).grpcCode = 5; // NOT_FOUND
+        throw err;
+      }
+
+      const otherActives = this.db
+        .prepare(
+          `SELECT memory_id, slot_revision FROM canonical_memories
+           WHERE namespace = ? AND entity_id = ? AND attribute_slot = ? AND status = 'ACTIVE' AND memory_id != ?`,
+        )
+        .all(winner.namespace, winner.entity_id, winner.attribute_slot, winningMemoryId) as any[];
+
+      let maxRev = Number(winner.slot_revision || 1);
+      for (const act of otherActives) {
+        if (Number(act.slot_revision || 0) > maxRev) {
+          maxRev = Number(act.slot_revision);
+        }
+        this.db
+          .prepare(
+            `UPDATE canonical_memories
+             SET status = 'SUPERSEDED', superseded_by = ?
+             WHERE memory_id = ?`,
+          )
+          .run(winningMemoryId, act.memory_id);
+      }
+
+      const nextRev = maxRev + 1;
+      this.db
+        .prepare(
+          `UPDATE canonical_memories
+           SET status = 'ACTIVE', superseded_by = '', slot_revision = ?
+           WHERE memory_id = ?`,
+        )
+        .run(nextRev, winningMemoryId);
+
+      if (losingMemoryId && losingMemoryId !== winningMemoryId) {
+        const loser = this.db
+          .prepare('SELECT memory_id FROM canonical_memories WHERE memory_id = ?')
+          .get(losingMemoryId) as any;
+        if (loser) {
+          this.db
+            .prepare(
+              `UPDATE canonical_memories
+               SET status = 'SUPERSEDED', superseded_by = ?
+               WHERE memory_id = ?`,
+            )
+            .run(winningMemoryId, losingMemoryId);
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO memory_links(from_memory_id, to_memory_id, relation, created_by, created_at_ms)
+               VALUES(?, ?, 'RESOLVED_OVER', ?, ?)`,
+            )
+            .run(winningMemoryId, losingMemoryId, actorPlugin || 'human-resolver', now);
+        }
+      }
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    // note is preserved for audit callers; return fresh winning record with links
+    void note;
+    const updated = this.db
+      .prepare('SELECT * FROM canonical_memories WHERE memory_id = ?')
+      .get(winningMemoryId) as any;
+    return this.rowToCanonicalRecord(updated);
+  }
+
   private getLinks(memoryId: string): MemoryEdge[] {
     return this.db
       .prepare(

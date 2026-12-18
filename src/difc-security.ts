@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import {
   ConfidentialityMask,
   EffectClass,
@@ -8,9 +11,11 @@ import {
   RankToIntegrity,
 } from '@know-mesh/proto';
 import type {
+  ApprovalTicketView,
   EffectClassName,
   IntegrityLevelName,
   MemoryRecord,
+  TaskGraph,
 } from '@know-mesh/proto';
 
 export interface ServerToolPolicy {
@@ -127,6 +132,7 @@ export function isNamespaceAllowed(requested: string, allowedPatterns: string[])
 
 export class DifcSecurityEngine {
   sharedSecret: string;
+  db?: DatabaseSync;
   privateKey: crypto.KeyObject;
   publicKey: crypto.KeyObject;
   publicKeyPem: string;
@@ -135,22 +141,180 @@ export class DifcSecurityEngine {
   pluginNamespaces: Map<string, string[]>;
   turns: Map<string, TurnSecurityContext>;
   tickets: Map<string, PendingApprovalTicket>;
+  pendingGraphs: Map<string, { req: any; graph: TaskGraph }>;
 
-  constructor(sharedSecret = 'know-mesh-dev-secret') {
+  constructor(sharedSecret = 'know-mesh-dev-secret', opts?: { db?: DatabaseSync; keyDir?: string }) {
     this.sharedSecret = sharedSecret;
-    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
-    this.privateKey = privateKey;
-    this.publicKey = publicKey;
-    this.publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    this.db = opts?.db;
+
+    const loaded = this.loadOrGenerateKeypair(opts?.keyDir);
+    this.privateKey = loaded.privateKey;
+    this.publicKey = loaded.publicKey;
+    this.publicKeyPem = loaded.publicKeyPem;
+
     this.toolPolicies = new Map();
     this.pluginCeilings = new Map();
     this.pluginNamespaces = new Map();
     this.turns = new Map();
     this.tickets = new Map();
+    this.pendingGraphs = new Map();
 
     for (const p of DEFAULT_TOOL_POLICIES) {
       this.toolPolicies.set(p.tool_id, p);
     }
+
+    if (this.db) {
+      this.initTicketTable();
+      this.reloadTicketsFromDb();
+    }
+  }
+
+  private loadOrGenerateKeypair(keyDir?: string): {
+    privateKey: crypto.KeyObject;
+    publicKey: crypto.KeyObject;
+    publicKeyPem: string;
+  } {
+    if (keyDir) {
+      fs.mkdirSync(keyDir, { recursive: true });
+      const privPath = path.join(keyDir, 'ed25519_private.pem');
+      const pubPath = path.join(keyDir, 'ed25519_public.pem');
+      if (fs.existsSync(privPath) && fs.existsSync(pubPath)) {
+        const privPem = fs.readFileSync(privPath, 'utf8');
+        const pubPem = fs.readFileSync(pubPath, 'utf8');
+        return {
+          privateKey: crypto.createPrivateKey(privPem),
+          publicKey: crypto.createPublicKey(pubPem),
+          publicKeyPem: pubPem,
+        };
+      }
+      const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+      const privPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+      const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+      fs.writeFileSync(privPath, privPem, { mode: 0o600 });
+      fs.chmodSync(privPath, 0o600);
+      fs.writeFileSync(pubPath, pubPem, { mode: 0o644 });
+      fs.chmodSync(pubPath, 0o644);
+      return { privateKey, publicKey, publicKeyPem: pubPem };
+    }
+
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    return {
+      privateKey,
+      publicKey,
+      publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    };
+  }
+
+  private initTicketTable(): void {
+    if (!this.db) return;
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS approval_tickets (
+        ticket_id TEXT PRIMARY KEY,
+        graph_id TEXT NOT NULL,
+        tool_id TEXT NOT NULL,
+        caller_plugin_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        taint_lineage_json TEXT NOT NULL,
+        payload_digest TEXT NOT NULL,
+        req_json TEXT NOT NULL DEFAULT '',
+        graph_json TEXT NOT NULL DEFAULT '',
+        created_at_ms INTEGER NOT NULL,
+        resolved INTEGER NOT NULL DEFAULT 0,
+        approved INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+  }
+
+  private reloadTicketsFromDb(): void {
+    if (!this.db) return;
+    const rows = this.db
+      .prepare('SELECT * FROM approval_tickets ORDER BY created_at_ms DESC')
+      .all() as any[];
+    for (const r of rows) {
+      this.tickets.set(r.ticket_id, {
+        ticket_id: r.ticket_id,
+        graph_id: r.graph_id,
+        tool_id: r.tool_id,
+        caller_plugin_id: r.caller_plugin_id,
+        turn_id: r.turn_id,
+        reason: r.reason,
+        taint_lineage: JSON.parse(r.taint_lineage_json || '[]'),
+        payload_digest: r.payload_digest,
+        created_at_ms: Number(r.created_at_ms),
+        resolved: Boolean(r.resolved),
+        approved: Boolean(r.approved),
+      });
+      if (!r.resolved && r.graph_json) {
+        try {
+          this.pendingGraphs.set(r.ticket_id, {
+            req: r.req_json ? JSON.parse(r.req_json) : {},
+            graph: JSON.parse(r.graph_json),
+          });
+        } catch {
+          // ignore corrupted JSON
+        }
+      }
+    }
+  }
+
+  savePendingGraph(ticketId: string, req: any, graph: TaskGraph): void {
+    this.pendingGraphs.set(ticketId, { req, graph });
+    if (this.db) {
+      this.db
+        .prepare('UPDATE approval_tickets SET req_json = ?, graph_json = ? WHERE ticket_id = ?')
+        .run(JSON.stringify(req ?? {}), JSON.stringify(graph), ticketId);
+    }
+  }
+
+  loadPendingGraph(ticketId: string): { req: any; graph: TaskGraph } | undefined {
+    const cached = this.pendingGraphs.get(ticketId);
+    if (cached) return cached;
+    if (!this.db) return undefined;
+    const row = this.db
+      .prepare('SELECT req_json, graph_json FROM approval_tickets WHERE ticket_id = ?')
+      .get(ticketId) as any;
+    if (!row || !row.graph_json) return undefined;
+    try {
+      const parsed = {
+        req: row.req_json ? JSON.parse(row.req_json) : {},
+        graph: JSON.parse(row.graph_json) as TaskGraph,
+      };
+      this.pendingGraphs.set(ticketId, parsed);
+      return parsed;
+    } catch {
+      return undefined;
+    }
+  }
+
+  deletePendingGraph(ticketId: string): void {
+    this.pendingGraphs.delete(ticketId);
+    if (this.db) {
+      this.db
+        .prepare(`UPDATE approval_tickets SET req_json = '', graph_json = '' WHERE ticket_id = ?`)
+        .run(ticketId);
+    }
+  }
+
+  listTickets(includeResolved = false): ApprovalTicketView[] {
+    const out: ApprovalTicketView[] = [];
+    for (const t of this.tickets.values()) {
+      if (!includeResolved && t.resolved) continue;
+      out.push({
+        ticket_id: t.ticket_id,
+        graph_id: t.graph_id,
+        tool_id: t.tool_id,
+        caller_plugin_id: t.caller_plugin_id,
+        turn_id: t.turn_id,
+        reason: t.reason,
+        taint_lineage: [...t.taint_lineage],
+        created_at_ms: t.created_at_ms,
+        resolved: t.resolved,
+        approved: t.approved,
+      });
+    }
+    out.sort((a, b) => b.created_at_ms - a.created_at_ms);
+    return out;
   }
 
   registerToolPolicy(policy: ServerToolPolicy): void {
@@ -323,6 +487,26 @@ export class DifcSecurityEngine {
         approved: false,
       };
       this.tickets.set(ticketId, ticket);
+      if (this.db) {
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO approval_tickets(
+               ticket_id, graph_id, tool_id, caller_plugin_id, turn_id, reason,
+               taint_lineage_json, payload_digest, req_json, graph_json, created_at_ms, resolved, approved
+             ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, 0, 0)`,
+          )
+          .run(
+            ticket.ticket_id,
+            ticket.graph_id,
+            ticket.tool_id,
+            ticket.caller_plugin_id,
+            ticket.turn_id,
+            ticket.reason,
+            JSON.stringify(ticket.taint_lineage),
+            ticket.payload_digest,
+            ticket.created_at_ms,
+          );
+      }
       return { allowed: false, ticket };
     }
 
@@ -364,12 +548,15 @@ export class DifcSecurityEngine {
     }
     ticket.resolved = true;
     ticket.approved = approved;
+    if (this.db) {
+      this.db
+        .prepare('UPDATE approval_tickets SET resolved = 1, approved = ? WHERE ticket_id = ?')
+        .run(approved ? 1 : 0, ticketId);
+    }
     if (approved) {
-      const ctx = this.turns.get(ticket.turn_id);
-      if (ctx) {
-        ctx.integrity_rank = IntegrityRank[IntegrityLevel.USER_VERIFIED];
-        ctx.taint_lineage.push(`step_up_approved:${ticketId}`);
-      }
+      const ctx = this.turns.get(ticket.turn_id) ?? this.getOrCreateTurn(ticket.turn_id, ticket.caller_plugin_id);
+      ctx.integrity_rank = IntegrityRank[IntegrityLevel.USER_VERIFIED];
+      ctx.taint_lineage.push(`step_up_approved:${ticketId}`);
     }
     return ticket;
   }

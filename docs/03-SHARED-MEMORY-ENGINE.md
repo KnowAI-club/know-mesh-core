@@ -1,7 +1,7 @@
 # Component 03: Built-In 3-Tier Control Server Shared Memory (`SharedMemoryEngine`)
 
 - **File:** `packages/core/src/memory-engine.ts`
-- **gRPC Endpoints Served:** `MemoryGovernanceService.PutMemory`, `MemoryGovernanceService.QueryMemory`, `MemoryGovernanceService.LinkMemory`
+- **gRPC Endpoints Served:** `MemoryGovernanceService.PutMemory`, `MemoryGovernanceService.QueryMemory`, `MemoryGovernanceService.LinkMemory`, `MemoryGovernanceService.ResolveMemoryConflict`
 - **Storage Backend:** Embedded Node.js `node:sqlite` (`WAL` mode + `FTS5` virtual tables + 64-bit `BigInt` SimHash) — zero external database servers required for 24/7 cloud or local deployments.
 
 ---
@@ -13,6 +13,7 @@
 | `PutMemory` | `plugin_id`, `turn_id`, `idempotency_key`, `tier`, `slot_id`, `canonical { namespace, entity_id, attribute_slot }`, `value_text`, `expected_slot_revision`, `declared_integrity`, `conf_mask`, `causal_depth`, `is_background_trigger`, `source_uri`, `ttl_sec` | `record` (`MemoryRecord`), `deduplicated` (`bool`), `conflicts[]` (`MemoryRecord[]`), `dlp_redactions` (`uint32`) |
 | `QueryMemory` | `plugin_id`, `turn_id`, `namespace`, `fts_query`, `tiers[]`, `scratch_graph_id`, `min_integrity`, `include_superseded`, `limit <= 25` | `records[]`, `resulting_turn_integrity`, `resulting_turn_conf_mask` |
 | `LinkMemory` | `plugin_id`, `from_memory_id`, `to_memory_id`, `relation` (`DEPENDS_ON`, `PART_OF`, `CONFLICT_WITH`, `DERIVED_FROM`) | `Ack { ok, message }` |
+| `ResolveMemoryConflict` | `plugin_id`, `winning_memory_id`, `losing_memory_id`, `resolution_note` | Updated winning `MemoryRecord` |
 
 ---
 
@@ -36,3 +37,4 @@
    - *Stage 1 (Alias Normalization):* Maps known synonyms (`tz`, `timezone`, `local_tz` $\rightarrow$ `pref.timezone`; `release_date`, `video_launch_day` $\rightarrow$ `project.launch_date`).
    - *Stage 2 (64-bit SimHash + Token Overlap Sibling Probe):* Compares incoming value against all `ACTIVE` sibling slots under `(namespace, entity_id)`. If 64-bit SimHash Hamming distance `<= 10` OR token overlap `>= 0.50` with a divergent value, commits the incoming record as `status = 'CONFLICTED'`, creates a `CONFLICT_WITH` link in `memory_links`, and returns `conflicts[]`.
 6. **Safe FTS5 Query Sanitization:** Extracts `[a-zA-Z0-9_]+` tokens, double-quotes each token, and joins with ` OR ` so natural-language punctuation never throws an SQLite FTS5 syntax error.
+7. **Canonical Conflict Resolution (`resolveConflict`):** Inside `BEGIN IMMEDIATE`, validates `winning_memory_id` (throws gRPC `NOT_FOUND (5)` if absent), supersedes any other `ACTIVE` row on `(winner.namespace, winner.entity_id, winner.attribute_slot)` with `status = 'SUPERSEDED', superseded_by = winning_memory_id`, increments `slot_revision`, promotes the winning row to `status = 'ACTIVE'`, and if `losing_memory_id` is supplied marks it `SUPERSEDED` and records a `RESOLVED_OVER` edge in `memory_links`.

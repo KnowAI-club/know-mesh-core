@@ -21,6 +21,7 @@ export interface ActiveAttempt {
   continuation_ref?: any;
   remaining_clarify_rounds: number;
   started_at_ms: number;
+  deadline_unix_ms: number;
 }
 
 export function computeIntentFingerprint(instruction: string, inputs: ContextSlice[] = []): string {

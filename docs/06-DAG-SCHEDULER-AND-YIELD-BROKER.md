@@ -1,7 +1,7 @@
 # Component 06: Pillar-DAG Scheduler & Park-and-Yield Deadlock Broker (`DeadlockAndYieldBroker`)
 
 - **File:** `packages/core/src/dag-yield-broker.ts`
-- **gRPC Operations Powered:** `ControlPlaneService.SubmitTaskGraph`, `TaskYield`, `TaskResume`, `TaskDispatch`
+- **gRPC Operations Powered:** `ControlPlaneService.SubmitTaskGraph`, `ControlPlaneService.AwaitTaskGraph`, `TaskYield`, `TaskResume`, `TaskDispatch`, `TaskCancel`
 - **24/7 Cloud Role:** Orchestrates compound multi-pillar requests across 2–6 connected agents with mathematical deadlock freedom and zero wasted concurrency slots during asynchronous cloud-agent clarifications.
 
 ---
@@ -22,3 +22,9 @@
 
 ### 4. Scoped Re-Entrancy (`hasTupleCycle`)
 - Tracks `(plugin_id, pillar, intent_fingerprint)` tuples on `call_stack` instead of bare `plugin_id`s—allowing `Claude[CODING] -> Grok[RESEARCH] -> Claude[MEMORY]` while deterministically blocking identical infinite loops.
+
+### 5. Per-Attempt Deadline Tracking (`ActiveAttempt.deadline_unix_ms`)
+- Every registered `ActiveAttempt` stores its absolute `deadline_unix_ms` (refreshed on `TaskResume`), enabling the Control Plane's 1-second watchdog timer to detect stalled attempts holding a worker slot (`slot_held === true && now > deadline_unix_ms`), emit `TaskCancel`, penalize the plugin with `OUTCOME_DEADLINE_EXCEEDED`, and trigger automatic failover.
+
+### 6. Dynamic `TaskYield.subgraph` Fork-Join
+- Plugins may yield a validated child `TaskGraph` (`yld.subgraph`) to dynamically fork sub-tasks across the mesh. The Control Plane executes the child DAG and automatically resumes the suspended parent attempt via `TaskResume` with all child `NodeOutputEntry` artifacts projected as `ContextSlice[]` (`role: 'subgraph:<node_id>'`).
