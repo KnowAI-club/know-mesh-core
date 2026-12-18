@@ -1,0 +1,14 @@
+{
+  "name": "@know-mesh/core",
+  "version": "1.0.0",
+  "description": "24/7 Headless Pure-gRPC Control Server, Built-In 3-Tier SQLite Shared Memory, DIFC Zero-Trust Security & Bandit DAG Router",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.14.7",
+    "@know-mesh/proto": "1.0.0"
+  }
+}

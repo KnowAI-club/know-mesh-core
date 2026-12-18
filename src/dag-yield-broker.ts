@@ -1,0 +1,242 @@
+import crypto from 'node:crypto';
+import { CapabilityPillar, PillarMask, WireLimits } from '@know-mesh/proto';
+import type {
+  CapabilityPillarName,
+  CompoundPrompt,
+  ContextSlice,
+  DependencyEdge,
+  TaskGraph,
+  TaskNode,
+} from '@know-mesh/proto';
+
+export interface ActiveAttempt {
+  attempt_id: string;
+  graph_id: string;
+  node_id: string;
+  plugin_id: string;
+  pillar: CapabilityPillarName;
+  turn_id: string;
+  slot_held: boolean;
+  waiting_on_plugin?: string;
+  continuation_ref?: any;
+  remaining_clarify_rounds: number;
+  started_at_ms: number;
+}
+
+export function computeIntentFingerprint(instruction: string, inputs: ContextSlice[] = []): string {
+  const hash = crypto.createHash('sha256');
+  hash.update((instruction || '').trim().toLowerCase());
+  for (const inp of inputs) {
+    hash.update('|');
+    hash.update(inp.artifact?.sha256_hex ?? '');
+  }
+  return hash.digest('hex').slice(0, 16);
+}
+
+/**
+ * Validates that a TaskGraph has <= MAX_DAG_NODES nodes and zero cycles using Kahn's algorithm.
+ */
+export function validateTaskDag(graph: TaskGraph): { valid: boolean; topoOrder: string[]; error?: string } {
+  if (!graph.nodes || graph.nodes.length === 0) {
+    return { valid: false, topoOrder: [], error: 'TaskGraph must contain at least 1 TaskNode' };
+  }
+  if (graph.nodes.length > WireLimits.MAX_DAG_NODES) {
+    return {
+      valid: false,
+      topoOrder: [],
+      error: `TaskGraph node count ${graph.nodes.length} exceeds cap ${WireLimits.MAX_DAG_NODES}`,
+    };
+  }
+
+  const indegree = new Map<string, number>();
+  const adj = new Map<string, string[]>();
+  for (const n of graph.nodes) {
+    if (indegree.has(n.node_id)) {
+      return { valid: false, topoOrder: [], error: `Duplicate node_id '${n.node_id}'` };
+    }
+    if (!n.pillar || n.pillar === CapabilityPillar.UNSPECIFIED) {
+      return { valid: false, topoOrder: [], error: `Node '${n.node_id}' must specify exactly one CapabilityPillar` };
+    }
+    indegree.set(n.node_id, 0);
+    adj.set(n.node_id, []);
+  }
+
+  for (const e of graph.edges ?? []) {
+    if (!indegree.has(e.from_node) || !indegree.has(e.to_node)) {
+      return { valid: false, topoOrder: [], error: `Edge references unknown node: ${e.from_node} -> ${e.to_node}` };
+    }
+    adj.get(e.from_node)!.push(e.to_node);
+    indegree.set(e.to_node, (indegree.get(e.to_node) ?? 0) + 1);
+  }
+
+  const queue: string[] = [];
+  for (const [id, deg] of indegree.entries()) {
+    if (deg === 0) queue.push(id);
+  }
+
+  const topoOrder: string[] = [];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    topoOrder.push(cur);
+    for (const nxt of adj.get(cur) ?? []) {
+      const nextDeg = (indegree.get(nxt) ?? 1) - 1;
+      indegree.set(nxt, nextDeg);
+      if (nextDeg === 0) queue.push(nxt);
+    }
+  }
+
+  if (topoOrder.length !== graph.nodes.length) {
+    return { valid: false, topoOrder: [], error: 'TaskGraph contains a dependency cycle (rejected by Kahn check)' };
+  }
+  return { valid: true, topoOrder };
+}
+
+/**
+ * Deterministically decomposes a multi-pillar CompoundPrompt into an atomic 1-pillar-per-node DAG
+ * respecting natural producer -> consumer flow: RESEARCH -> CODING / TASKS -> CONTENT.
+ */
+export function decomposeCompoundPrompt(compound: CompoundPrompt): TaskGraph {
+  const graphId = `grp_${crypto.randomBytes(6).toString('hex')}`;
+  const mask = compound.pillars_mask >>> 0;
+  const nodes: TaskNode[] = [];
+  const edges: DependencyEdge[] = [];
+
+  const addNode = (id: string, pillar: CapabilityPillarName, directive: string, toolId = 'mesh.read_only') => {
+    nodes.push({
+      node_id: id,
+      pillar,
+      instruction: `[${pillar}] ${directive} — Context: ${compound.prompt}`,
+      target_tool_id: toolId,
+      static_inputs: compound.inputs ?? [],
+      fallbacks: [CapabilityPillar.RESEARCH, CapabilityPillar.CODING],
+    });
+  };
+
+  if (mask & PillarMask.MEMORY) {
+    addNode('n_memory', CapabilityPillar.MEMORY, 'Recall verified facts & past decisions');
+  }
+  if (mask & PillarMask.RESEARCH) {
+    addNode('n_research', CapabilityPillar.RESEARCH, 'Gather live trends, evidence & references', 'grok_bot.x_research');
+  }
+  if (mask & PillarMask.CODING) {
+    addNode('n_coding', CapabilityPillar.CODING, 'Architect & implement verified code artifacts', 'claude_duet.code_draft');
+  }
+  if (mask & PillarMask.TASKS) {
+    addNode('n_tasks', CapabilityPillar.TASKS, 'Schedule calendar, workspace sheets & operational tasks');
+  }
+  if (mask & PillarMask.CONTENT) {
+    addNode('n_content', CapabilityPillar.CONTENT, 'Draft high-impact social/creator packaging');
+  }
+
+  if (nodes.length === 0) {
+    addNode('n_research', CapabilityPillar.RESEARCH, 'Analyze and execute request');
+  }
+
+  const has = (id: string) => nodes.some((n) => n.node_id === id);
+  if (has('n_memory') && has('n_research')) {
+    edges.push({ from_node: 'n_memory', to_node: 'n_research', role: 'prior_memory' });
+  }
+  if (has('n_research') && has('n_coding')) {
+    edges.push({ from_node: 'n_research', to_node: 'n_coding', role: 'research_evidence' });
+  }
+  if (has('n_research') && has('n_tasks')) {
+    edges.push({ from_node: 'n_research', to_node: 'n_tasks', role: 'research_evidence' });
+  }
+  if (has('n_coding') && has('n_content')) {
+    edges.push({ from_node: 'n_coding', to_node: 'n_content', role: 'technical_artifact' });
+  } else if (has('n_research') && has('n_content')) {
+    edges.push({ from_node: 'n_research', to_node: 'n_content', role: 'research_evidence' });
+  }
+  if (has('n_tasks') && has('n_content')) {
+    edges.push({ from_node: 'n_tasks', to_node: 'n_content', role: 'schedule_context' });
+  }
+
+  return {
+    graph_id: graphId,
+    nodes,
+    edges,
+    deadline_unix_ms: compound.deadline_unix_ms || Date.now() + 120_000,
+    max_hops: 4,
+    namespace: compound.namespace || 'global',
+  };
+}
+
+/**
+ * Maintains the global Wait-For Graph (WFG) across non-yielding plugins
+ * and enforces tuple-based cycle detection (plugin_id, pillar, intent_fingerprint).
+ */
+export class DeadlockAndYieldBroker {
+  // holderPlugin -> Set<waitedOnPlugin> (ONLY for attempts where slot_held === true)
+  waitEdges: Map<string, Set<string>>;
+  attempts: Map<string, ActiveAttempt>;
+
+  constructor() {
+    this.waitEdges = new Map();
+    this.attempts = new Map();
+  }
+
+  registerAttempt(attempt: ActiveAttempt): void {
+    this.attempts.set(attempt.attempt_id, attempt);
+  }
+
+  getAttempt(attemptId: string): ActiveAttempt | undefined {
+    return this.attempts.get(attemptId);
+  }
+
+  completeAttempt(attemptId: string): ActiveAttempt | undefined {
+    const att = this.attempts.get(attemptId);
+    if (!att) return undefined;
+    if (att.waiting_on_plugin) {
+      this.removeWaitEdge(att.plugin_id, att.waiting_on_plugin);
+    }
+    this.attempts.delete(attemptId);
+    return att;
+  }
+
+  /**
+   * Checks if adding a blocking wait edge (holderPlugin -> targetPlugin) would create a global WFG cycle.
+   * Runs in O(V + E), <50 microseconds for typical agent meshes.
+   */
+  wouldCauseDeadlock(holderPlugin: string, targetPlugin: string): boolean {
+    if (holderPlugin === targetPlugin) return true;
+    const visited = new Set<string>();
+    const stack: string[] = [targetPlugin];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (cur === holderPlugin) return true;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      for (const nxt of this.waitEdges.get(cur) ?? []) {
+        stack.push(nxt);
+      }
+    }
+    return false;
+  }
+
+  addWaitEdge(holderPlugin: string, targetPlugin: string): void {
+    if (!this.waitEdges.has(holderPlugin)) {
+      this.waitEdges.set(holderPlugin, new Set());
+    }
+    this.waitEdges.get(holderPlugin)!.add(targetPlugin);
+  }
+
+  removeWaitEdge(holderPlugin: string, targetPlugin: string): void {
+    this.waitEdges.get(holderPlugin)?.delete(targetPlugin);
+  }
+
+  /**
+   * Tuple-based re-entrancy check: blocks exact (plugin_id, pillar, intent_fingerprint) loops
+   * while permitting valid cross-pillar re-entrancy (e.g. Claude[CODING] -> Grok[RESEARCH] -> Claude[MEMORY]).
+   */
+  hasTupleCycle(
+    callStack: Array<{ plugin_id: string; pillar: CapabilityPillarName; intent_fingerprint: string }>,
+    candidate: { plugin_id: string; pillar: CapabilityPillarName; intent_fingerprint: string },
+  ): boolean {
+    return callStack.some(
+      (f) =>
+        f.plugin_id === candidate.plugin_id &&
+        f.pillar === candidate.pillar &&
+        f.intent_fingerprint === candidate.intent_fingerprint,
+    );
+  }
+}
