@@ -10,7 +10,7 @@ import {
   IntegrityRank,
   RankToIntegrity,
   createDefaultRuntimeSettings,
-} from '@know-mesh/proto';
+} from '@let-them-talk/proto';
 import type {
   ApprovalTicketView,
   EffectClassName,
@@ -18,7 +18,7 @@ import type {
   MemoryRecord,
   MeshRuntimeSettings,
   TaskGraph,
-} from '@know-mesh/proto';
+} from '@let-them-talk/proto';
 
 export interface ServerToolPolicy {
   tool_id: string;
@@ -165,7 +165,7 @@ export class DifcSecurityEngine {
   pendingGraphs: Map<string, { req: any; graph: TaskGraph }>;
 
   constructor(
-    sharedSecret = 'know-mesh-dev-secret',
+    sharedSecret = process.env.PAM_DEFAULT_DEV_SECRET || 'ltt-dev-secret',
     opts?: { db?: DatabaseSync; keyDir?: string; getSettings?: () => MeshRuntimeSettings },
   ) {
     this.sharedSecret = sharedSecret;

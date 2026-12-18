@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { CapabilityPillar, PillarMask, WireLimits } from '@know-mesh/proto';
+import { CapabilityPillar, PillarMask, WireLimits } from '@let-them-talk/proto';
 import type {
   CapabilityPillarName,
   CompoundPrompt,
@@ -8,7 +8,7 @@ import type {
   MeshRuntimeSettings,
   TaskGraph,
   TaskNode,
-} from '@know-mesh/proto';
+} from '@let-them-talk/proto';
 
 export interface ActiveAttempt {
   attempt_id: string;

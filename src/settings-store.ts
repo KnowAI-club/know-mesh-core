@@ -3,8 +3,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   RoutingProtocol,
   createDefaultRuntimeSettings,
-} from '@know-mesh/proto';
-import type { MeshRuntimeSettings } from '@know-mesh/proto';
+} from '@let-them-talk/proto';
+import type { MeshRuntimeSettings } from '@let-them-talk/proto';
 
 export interface StoredSettingsSnapshot {
   revision: number;
@@ -52,6 +52,18 @@ export function validateRuntimeSettings(settings: MeshRuntimeSettings): MeshRunt
   }
   if (settings.transport.heartbeat_interval_sec < 5) {
     throw new Error('transport.heartbeat_interval_sec must be >= 5');
+  }
+  if (!settings.branding || !String(settings.branding.app_name || '').trim()) {
+    throw new Error('branding.app_name must be a non-empty string');
+  }
+  if (!/^[a-z0-9][a-z0-9-]{1,48}$/.test(String(settings.branding.app_slug || ''))) {
+    throw new Error('branding.app_slug must match /^[a-z0-9][a-z0-9-]{1,48}$/');
+  }
+  if (!/^[a-z0-9][a-z0-9-]{0,16}$/.test(String(settings.branding.cli_name || ''))) {
+    throw new Error('branding.cli_name must match /^[a-z0-9][a-z0-9-]{0,16}$/');
+  }
+  if (!/^[a-z0-9]{2,12}$/.test(String(settings.branding.token_prefix || ''))) {
+    throw new Error('branding.token_prefix must match /^[a-z0-9]{2,12}$/');
   }
   return settings;
 }

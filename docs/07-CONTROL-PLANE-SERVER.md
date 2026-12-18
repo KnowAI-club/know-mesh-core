@@ -1,7 +1,7 @@
 # Component 07: Unified Pure-gRPC Control Plane Server (`ControlPlaneServer`)
 
 - **File:** `packages/core/src/server.ts`
-- **Public Entrypoint:** `packages/core/src/index.ts` (`@know-mesh/core`)
+- **Public Entrypoint:** `packages/core/src/index.ts` (`@let-them-talk/core`)
 - **24/7 Cloud Role:** Headless, always-on pure-gRPC server that binds **both** TCP/mTLS (`0.0.0.0:50051` for distributed multi-container 24/7 clouds) and Unix Domain Sockets (`unix:///tmp/know-mesh/control.sock` for single-VPS deployments). Zero REST endpoints exist in this process.
 
 ---

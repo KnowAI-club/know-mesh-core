@@ -11,7 +11,7 @@ import {
   RankToIntegrity,
   WireLimits,
   loadPamProto,
-} from '@know-mesh/proto';
+} from '@let-them-talk/proto';
 import type {
   ArtifactRef,
   ContextSlice,
@@ -21,7 +21,7 @@ import type {
   TaskDispatch,
   TaskGraph,
   TaskNode,
-} from '@know-mesh/proto';
+} from '@let-them-talk/proto';
 import { ArtifactCasStore } from './cas-store.ts';
 import { LeaseFenceAndWal } from './lease-fence.ts';
 import { SharedMemoryEngine } from './memory-engine.ts';
@@ -117,7 +117,7 @@ export class ControlPlaneServer {
     this.cas = new ArtifactCasStore(casDir, getSettings);
     this.leaseWal = new LeaseFenceAndWal(this.db);
     this.memory = new SharedMemoryEngine(this.db, getSettings);
-    this.security = new DifcSecurityEngine(options.sharedSecret ?? 'know-mesh-dev-secret', {
+    this.security = new DifcSecurityEngine(options.sharedSecret ?? (process.env.PAM_DEFAULT_DEV_SECRET || 'ltt-dev-secret'), {
       db: this.db,
       keyDir: dbPath !== ':memory:' ? path.dirname(path.resolve(dbPath)) : undefined,
       getSettings,

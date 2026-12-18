@@ -6,7 +6,7 @@ import {
   MemoryTier,
   RankToIntegrity,
   createDefaultRuntimeSettings,
-} from '@know-mesh/proto';
+} from '@let-them-talk/proto';
 import type {
   CanonicalKey,
   IntegrityLevelName,
@@ -14,7 +14,7 @@ import type {
   MemoryRecord,
   MemoryTierName,
   MeshRuntimeSettings,
-} from '@know-mesh/proto';
+} from '@let-them-talk/proto';
 
 const SLOT_ALIASES: Record<string, string> = {
   tz: 'pref.timezone',

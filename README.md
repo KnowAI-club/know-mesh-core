@@ -1,6 +1,6 @@
-# `@know-mesh/core` (`KnowAI-club/know-mesh-core`)
+# `@let-them-talk/core` (`KnowAI-club/let-them-talk-core`)
 
-24/7 Headless Pure-gRPC Control Server for **Know-Mesh** (`KnowAI-club/know-mesh`). Zero REST APIs, zero external database dependencies (embedded SQLite WAL + FTS5 + 64-bit SimHash + SHA-256 Local/gRPC CAS).
+24/7 Headless Pure-gRPC Control Server for **Let Them Talk** (`KnowAI-club/let-them-talk`). Zero REST APIs, zero external database dependencies (embedded SQLite WAL + FTS5 + 64-bit SimHash + SHA-256 Local/gRPC CAS).
 
 ## Component Documentation Index
 1. [01-ARTIFACT-CAS-VAULT.md](./docs/01-ARTIFACT-CAS-VAULT.md) — Content-Addressed Store & Context Slice Projections

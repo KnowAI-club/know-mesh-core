@@ -4,13 +4,13 @@ import {
   PillarSlaMs,
   RoutingProtocol,
   createDefaultRuntimeSettings,
-} from '@know-mesh/proto';
+} from '@let-them-talk/proto';
 import type {
   CapabilityPillarName,
   MeshRuntimeSettings,
   OutcomeCodeName,
   PillarRegistration,
-} from '@know-mesh/proto';
+} from '@let-them-talk/proto';
 
 export interface PluginRuntimeEntry {
   plugin_id: string;

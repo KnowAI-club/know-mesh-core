@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { WireLimits } from '@know-mesh/proto';
-import type { ArtifactRef, MeshRuntimeSettings } from '@know-mesh/proto';
+import { WireLimits } from '@let-them-talk/proto';
+import type { ArtifactRef, MeshRuntimeSettings } from '@let-them-talk/proto';
 
 export interface PutArtifactOptions {
   data: Buffer;
