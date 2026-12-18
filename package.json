@@ -1,6 +1,6 @@
 {
   "name": "@let-them-talk/core",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "24/7 Headless Pure-gRPC Control Server, Built-In 3-Tier SQLite Shared Memory, DIFC Zero-Trust Security & 5-Protocol DAG Router",
   "type": "module",
   "license": "MIT",
@@ -9,6 +9,6 @@
   },
   "dependencies": {
     "@grpc/grpc-js": "^1.14.7",
-    "@let-them-talk/proto": "1.0.0"
+    "@let-them-talk/proto": "^1.0.0"
   }
 }
