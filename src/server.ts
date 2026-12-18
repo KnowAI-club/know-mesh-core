@@ -131,8 +131,8 @@ export class ControlPlaneServer {
         'SETTINGS',
         snap.updated_by || 'admin',
         '',
-        `Runtime settings updated (v${snap.version}, protocol=${snap.settings.routing.protocol})`,
-        { version: snap.version, protocol: snap.settings.routing.protocol },
+        `Runtime settings updated (v${snap.revision}, protocol=${snap.settings.routing.protocol})`,
+        { version: snap.revision, protocol: snap.settings.routing.protocol },
       );
     });
 
@@ -1468,7 +1468,7 @@ export class ControlPlaneServer {
     const snap = this.settingsStore.getSnapshot();
     cb(null, {
       settings_json: JSON.stringify(snap.settings),
-      version: snap.version,
+      version: snap.revision,
       updated_at_ms: snap.updated_at_ms,
       updated_by: snap.updated_by,
     });
@@ -1485,7 +1485,7 @@ export class ControlPlaneServer {
       );
       cb(null, {
         settings_json: JSON.stringify(snap.settings),
-        version: snap.version,
+        version: snap.revision,
         updated_at_ms: snap.updated_at_ms,
         updated_by: snap.updated_by,
       });
@@ -1499,7 +1499,7 @@ export class ControlPlaneServer {
     const snap = this.settingsStore.reset(req?.actor || 'grpc-admin');
     cb(null, {
       settings_json: JSON.stringify(snap.settings),
-      version: snap.version,
+      version: snap.revision,
       updated_at_ms: snap.updated_at_ms,
       updated_by: snap.updated_by,
     });
