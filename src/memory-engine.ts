@@ -488,7 +488,6 @@ export class SharedMemoryEngine {
 
         if (status === 'ACTIVE') {
           if (expectedRev !== currentActive.slot_revision) {
-            this.db.exec('ROLLBACK');
             const err = new Error(
               `ABORTED: CAS_CONFLICT on ${namespace}/${entityId}/${attributeSlot}: expected_slot_revision=${expectedRev}, actual=${currentActive.slot_revision}`,
             );
@@ -511,7 +510,6 @@ export class SharedMemoryEngine {
             .run(memoryId, currentActive.memory_id, input.pluginId, now);
         }
       } else if (status === 'ACTIVE' && expectedRev !== 0) {
-        this.db.exec('ROLLBACK');
         const err = new Error(
           `ABORTED: CAS_CONFLICT on new slot ${namespace}/${entityId}/${attributeSlot}: expected_slot_revision=${expectedRev}, actual=0`,
         );
