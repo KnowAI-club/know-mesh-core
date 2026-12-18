@@ -1,0 +1,207 @@
+import fs from 'node:fs';
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  RoutingProtocol,
+  createDefaultRuntimeSettings,
+} from '@know-mesh/proto';
+import type { MeshRuntimeSettings } from '@know-mesh/proto';
+
+export interface StoredSettingsSnapshot {
+  revision: number;
+  updated_at_ms: number;
+  updated_by: string;
+  settings: MeshRuntimeSettings;
+}
+
+function isPlainObject(v: unknown): v is Record<string, any> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function deepMerge<T extends Record<string, any>>(base: T, patch: Record<string, any>): T {
+  const out: Record<string, any> = Array.isArray(base) ? [...base] : { ...base };
+  for (const [key, val] of Object.entries(patch || {})) {
+    if (val === undefined) continue;
+    if (isPlainObject(val) && isPlainObject(out[key])) {
+      // Replace full maps for slot_aliases, preferred_plugins_by_pillar, plugin_overrides only when nested keys merge cleanly
+      out[key] = deepMerge(out[key], val);
+    } else {
+      out[key] = Array.isArray(val) ? [...val] : val;
+    }
+  }
+  return out as T;
+}
+
+export function validateRuntimeSettings(settings: MeshRuntimeSettings): MeshRuntimeSettings {
+  const validProtocols = Object.values(RoutingProtocol) as string[];
+  if (!validProtocols.includes(settings.routing.protocol)) {
+    throw new Error(
+      `Invalid routing.protocol '${settings.routing.protocol}'. Expected one of: ${validProtocols.join(', ')}`,
+    );
+  }
+  if (settings.routing.forgetting_gamma <= 0 || settings.routing.forgetting_gamma > 1) {
+    throw new Error('routing.forgetting_gamma must be in (0, 1]');
+  }
+  if (settings.routing.circuit_breaker_failure_threshold < 1) {
+    throw new Error('routing.circuit_breaker_failure_threshold must be >= 1');
+  }
+  if (settings.dag.max_dag_nodes < 1 || settings.dag.max_dag_nodes > 64) {
+    throw new Error('dag.max_dag_nodes must be between 1 and 64');
+  }
+  if (settings.memory.simhash_hamming_threshold < 0 || settings.memory.simhash_hamming_threshold > 64) {
+    throw new Error('memory.simhash_hamming_threshold must be between 0 and 64');
+  }
+  if (settings.transport.heartbeat_interval_sec < 5) {
+    throw new Error('transport.heartbeat_interval_sec must be >= 5');
+  }
+  return settings;
+}
+
+export class RuntimeSettingsStore {
+  db: DatabaseSync;
+  seedFilePath?: string;
+  snapshot: StoredSettingsSnapshot;
+  listeners: Set<(snap: StoredSettingsSnapshot) => void>;
+
+  constructor(db: DatabaseSync, seedFilePath?: string) {
+    this.db = db;
+    this.seedFilePath = seedFilePath || process.env.PAM_SETTINGS_FILE || undefined;
+    this.listeners = new Set();
+    this.initSchema();
+    this.snapshot = this.loadOrSeed();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS mesh_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        revision INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        updated_by TEXT NOT NULL,
+        settings_json TEXT NOT NULL
+      );
+    `);
+  }
+
+  private buildInitialDefaults(): MeshRuntimeSettings {
+    let base = createDefaultRuntimeSettings(process.env);
+    if (this.seedFilePath && fs.existsSync(this.seedFilePath)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(this.seedFilePath, 'utf8'));
+        if (isPlainObject(raw)) {
+          base = deepMerge(base, raw);
+        }
+      } catch {
+        // Ignore unreadable seed file; defaults remain valid
+      }
+    }
+    return validateRuntimeSettings(base);
+  }
+
+  private loadOrSeed(): StoredSettingsSnapshot {
+    const row = this.db
+      .prepare('SELECT revision, updated_at_ms, updated_by, settings_json FROM mesh_settings WHERE id = 1')
+      .get() as { revision: number; updated_at_ms: number; updated_by: string; settings_json: string } | undefined;
+
+    if (row) {
+      const defaults = this.buildInitialDefaults();
+      try {
+        const parsed = JSON.parse(row.settings_json);
+        return {
+          revision: Number(row.revision),
+          updated_at_ms: Number(row.updated_at_ms),
+          updated_by: row.updated_by,
+          settings: validateRuntimeSettings(deepMerge(defaults, parsed)),
+        };
+      } catch {
+        // Fall through to re-seed cleanly
+      }
+    }
+
+    const initial = this.buildInitialDefaults();
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO mesh_settings(id, revision, updated_at_ms, updated_by, settings_json)
+         VALUES(1, 1, ?, 'system-init', ?)`,
+      )
+      .run(now, JSON.stringify(initial));
+
+    return {
+      revision: 1,
+      updated_at_ms: now,
+      updated_by: 'system-init',
+      settings: initial,
+    };
+  }
+
+  get(): MeshRuntimeSettings {
+    return this.snapshot.settings;
+  }
+
+  getSnapshot(): StoredSettingsSnapshot {
+    return this.snapshot;
+  }
+
+  onChange(listener: (snap: StoredSettingsSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  update(patch: Record<string, any>, actor = 'admin', merge = true): StoredSettingsSnapshot {
+    const base = merge ? this.snapshot.settings : this.buildInitialDefaults();
+    const nextSettings = validateRuntimeSettings(deepMerge(base, patch));
+    const nextRev = this.snapshot.revision + 1;
+    const now = Date.now();
+
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO mesh_settings(id, revision, updated_at_ms, updated_by, settings_json)
+         VALUES(1, ?, ?, ?, ?)`,
+      )
+      .run(nextRev, now, actor || 'admin', JSON.stringify(nextSettings));
+
+    this.snapshot = {
+      revision: nextRev,
+      updated_at_ms: now,
+      updated_by: actor || 'admin',
+      settings: nextSettings,
+    };
+
+    for (const fn of this.listeners) {
+      try {
+        fn(this.snapshot);
+      } catch {
+        // isolate subscriber errors
+      }
+    }
+    return this.snapshot;
+  }
+
+  reset(actor = 'admin'): StoredSettingsSnapshot {
+    const fresh = this.buildInitialDefaults();
+    const nextRev = this.snapshot.revision + 1;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO mesh_settings(id, revision, updated_at_ms, updated_by, settings_json)
+         VALUES(1, ?, ?, ?, ?)`,
+      )
+      .run(nextRev, now, actor || 'admin', JSON.stringify(fresh));
+
+    this.snapshot = {
+      revision: nextRev,
+      updated_at_ms: now,
+      updated_by: actor || 'admin',
+      settings: fresh,
+    };
+
+    for (const fn of this.listeners) {
+      try {
+        fn(this.snapshot);
+      } catch {
+        // ignore
+      }
+    }
+    return this.snapshot;
+  }
+}

@@ -9,12 +9,14 @@ import {
   IntegrityLevel,
   IntegrityRank,
   RankToIntegrity,
+  createDefaultRuntimeSettings,
 } from '@know-mesh/proto';
 import type {
   ApprovalTicketView,
   EffectClassName,
   IntegrityLevelName,
   MemoryRecord,
+  MeshRuntimeSettings,
   TaskGraph,
 } from '@know-mesh/proto';
 
@@ -108,7 +110,13 @@ const SECRET_PATTERNS: RegExp[] = [
   /\b(API_KEY|SECRET_KEY|ACCESS_TOKEN|PASSWORD)\s*=\s*['"]?[^\s'"]{8,}['"]?/gi,
 ];
 
-export function scrubSecrets(text: string): { cleanText: string; redactedCount: number } {
+export function scrubSecrets(
+  text: string,
+  opts?: { enabled?: boolean; customPatterns?: string[] },
+): { cleanText: string; redactedCount: number } {
+  if (opts?.enabled === false) {
+    return { cleanText: text || '', redactedCount: 0 };
+  }
   let clean = text || '';
   let count = 0;
   for (const rx of SECRET_PATTERNS) {
@@ -116,6 +124,18 @@ export function scrubSecrets(text: string): { cleanText: string; redactedCount: 
       count++;
       return '[REDACTED_SECRET]';
     });
+  }
+  for (const pat of opts?.customPatterns ?? []) {
+    if (!pat) continue;
+    try {
+      const rx = new RegExp(pat, 'gi');
+      clean = clean.replace(rx, () => {
+        count++;
+        return '[REDACTED_SECRET]';
+      });
+    } catch {
+      // Ignore malformed custom regex
+    }
   }
   return { cleanText: clean, redactedCount: count };
 }
@@ -133,6 +153,7 @@ export function isNamespaceAllowed(requested: string, allowedPatterns: string[])
 export class DifcSecurityEngine {
   sharedSecret: string;
   db?: DatabaseSync;
+  getSettings: () => MeshRuntimeSettings;
   privateKey: crypto.KeyObject;
   publicKey: crypto.KeyObject;
   publicKeyPem: string;
@@ -143,9 +164,14 @@ export class DifcSecurityEngine {
   tickets: Map<string, PendingApprovalTicket>;
   pendingGraphs: Map<string, { req: any; graph: TaskGraph }>;
 
-  constructor(sharedSecret = 'know-mesh-dev-secret', opts?: { db?: DatabaseSync; keyDir?: string }) {
+  constructor(
+    sharedSecret = 'know-mesh-dev-secret',
+    opts?: { db?: DatabaseSync; keyDir?: string; getSettings?: () => MeshRuntimeSettings },
+  ) {
     this.sharedSecret = sharedSecret;
     this.db = opts?.db;
+    const fallback = createDefaultRuntimeSettings();
+    this.getSettings = opts?.getSettings ?? (() => fallback);
 
     const loaded = this.loadOrGenerateKeypair(opts?.keyDir);
     this.privateKey = loaded.privateKey;
@@ -159,14 +185,29 @@ export class DifcSecurityEngine {
     this.tickets = new Map();
     this.pendingGraphs = new Map();
 
-    for (const p of DEFAULT_TOOL_POLICIES) {
-      this.toolPolicies.set(p.tool_id, p);
-    }
+    this.syncToolPolicies();
 
     if (this.db) {
       this.initTicketTable();
       this.reloadTicketsFromDb();
     }
+  }
+
+  syncToolPolicies(): void {
+    const configured = this.getSettings().security.tool_policies;
+    const list = configured && configured.length > 0 ? configured : DEFAULT_TOOL_POLICIES;
+    this.toolPolicies.clear();
+    for (const p of list) {
+      this.toolPolicies.set(p.tool_id, { ...p });
+    }
+  }
+
+  scrub(text: string): { cleanText: string; redactedCount: number } {
+    const sec = this.getSettings().security;
+    return scrubSecrets(text, {
+      enabled: sec.dlp_enabled,
+      customPatterns: sec.custom_dlp_patterns,
+    });
   }
 
   private loadOrGenerateKeypair(keyDir?: string): {
@@ -343,16 +384,39 @@ export class DifcSecurityEngine {
     sourceIntegrityCeiling: IntegrityLevelName,
     allowedNamespaces: string[],
   ): void {
-    const rank = IntegrityRank[sourceIntegrityCeiling] ?? 1;
+    const settings = this.getSettings();
+    const override = settings.routing.plugin_overrides?.[pluginId];
+    const effectiveCeiling = override?.source_integrity_ceiling ?? sourceIntegrityCeiling;
+    const rank = IntegrityRank[effectiveCeiling] ?? 1;
     this.pluginCeilings.set(pluginId, rank);
+    const defaultNs =
+      settings.security.default_allowed_namespaces && settings.security.default_allowed_namespaces.length > 0
+        ? settings.security.default_allowed_namespaces
+        : ['global', 'project:*'];
     this.pluginNamespaces.set(
       pluginId,
-      allowedNamespaces && allowedNamespaces.length > 0 ? allowedNamespaces : ['global', 'project:*'],
+      override?.allowed_namespaces && override.allowed_namespaces.length > 0
+        ? override.allowed_namespaces
+        : allowedNamespaces && allowedNamespaces.length > 0
+          ? allowedNamespaces
+          : defaultNs,
     );
   }
 
+  private getEffectiveCeiling(pluginId: string): number {
+    const override = this.getSettings().routing.plugin_overrides?.[pluginId];
+    if (override?.source_integrity_ceiling && IntegrityRank[override.source_integrity_ceiling] !== undefined) {
+      return IntegrityRank[override.source_integrity_ceiling];
+    }
+    return this.pluginCeilings.get(pluginId) ?? IntegrityRank[IntegrityLevel.AGENT_INFERRED];
+  }
+
   assertNamespaceAllowed(pluginId: string, namespace: string): void {
-    const allowed = this.pluginNamespaces.get(pluginId);
+    const override = this.getSettings().routing.plugin_overrides?.[pluginId];
+    const allowed =
+      override?.allowed_namespaces && override.allowed_namespaces.length > 0
+        ? override.allowed_namespaces
+        : this.pluginNamespaces.get(pluginId);
     if (!allowed || !isNamespaceAllowed(namespace, allowed)) {
       const err = new Error(`PERMISSION_DENIED: plugin '${pluginId}' not authorized for namespace '${namespace}'`);
       (err as any).grpcCode = 7; // PERMISSION_DENIED
@@ -363,7 +427,7 @@ export class DifcSecurityEngine {
   getOrCreateTurn(turnId: string, pluginId: string, initialIntegrity?: IntegrityLevelName, initialConf = 0): TurnSecurityContext {
     const existing = this.turns.get(turnId);
     if (existing) return existing;
-    const ceiling = this.pluginCeilings.get(pluginId) ?? IntegrityRank[IntegrityLevel.AGENT_INFERRED];
+    const ceiling = this.getEffectiveCeiling(pluginId);
     const startRank =
       initialIntegrity !== undefined ? Math.min(ceiling, IntegrityRank[initialIntegrity] ?? ceiling) : ceiling;
     const ctx: TurnSecurityContext = {
@@ -414,7 +478,7 @@ export class DifcSecurityEngine {
     requestedConfMask: number,
   ): { integrity: IntegrityLevelName; confMask: number; parentMemoryIds: string[] } {
     const ctx = this.getOrCreateTurn(turnId, pluginId);
-    const ceiling = this.pluginCeilings.get(pluginId) ?? IntegrityRank[IntegrityLevel.AGENT_INFERRED];
+    const ceiling = this.getEffectiveCeiling(pluginId);
     const declaredRank = IntegrityRank[declaredIntegrity] ?? ceiling;
     const effectiveRank = Math.min(ctx.integrity_rank, declaredRank, ceiling);
     const effectiveConf = ctx.conf_mask | (requestedConfMask || 0);

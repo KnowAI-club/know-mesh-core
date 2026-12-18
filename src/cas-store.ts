@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { WireLimits } from '@know-mesh/proto';
-import type { ArtifactRef } from '@know-mesh/proto';
+import type { ArtifactRef, MeshRuntimeSettings } from '@know-mesh/proto';
 
 export interface PutArtifactOptions {
   data: Buffer;
@@ -13,9 +13,11 @@ export interface PutArtifactOptions {
 
 export class ArtifactCasStore {
   casDir: string;
+  getSettings?: () => MeshRuntimeSettings;
 
-  constructor(casDir: string) {
+  constructor(casDir: string, getSettings?: () => MeshRuntimeSettings) {
     this.casDir = path.resolve(casDir);
+    this.getSettings = getSettings;
     fs.mkdirSync(path.join(this.casDir, 'sha256'), { recursive: true });
     fs.mkdirSync(path.join(this.casDir, 'tmp'), { recursive: true });
   }
@@ -29,10 +31,11 @@ export class ArtifactCasStore {
   }
 
   normalizeSynopsis(synopsis: string, fallbackText: string): string {
+    const maxTokens = this.getSettings?.().transport.max_synopsis_tokens ?? WireLimits.MAX_SYNOPSIS_TOKENS;
     const raw = (synopsis || fallbackText || 'binary artifact').trim();
     const tokens = raw.split(/\s+/);
-    if (tokens.length <= WireLimits.MAX_SYNOPSIS_TOKENS) return raw;
-    return tokens.slice(0, WireLimits.MAX_SYNOPSIS_TOKENS).join(' ') + ' ...';
+    if (tokens.length <= maxTokens) return raw;
+    return tokens.slice(0, maxTokens).join(' ') + ' ...';
   }
 
   put(opts: PutArtifactOptions): ArtifactRef {
@@ -76,7 +79,8 @@ export class ArtifactCasStore {
       synopsis,
     };
 
-    if (opts.data.length <= WireLimits.INLINE_CAS_MAX_BYTES) {
+    const inlineMax = this.getSettings?.().transport.inline_cas_max_bytes ?? WireLimits.INLINE_CAS_MAX_BYTES;
+    if (opts.data.length <= inlineMax) {
       ref.inline_small = opts.data;
     }
 

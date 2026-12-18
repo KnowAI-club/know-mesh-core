@@ -18,3 +18,5 @@ export {
 } from './dag-yield-broker.ts';
 export { ControlPlaneServer } from './server.ts';
 export type { ControlPlaneServerOptions } from './server.ts';
+export { RuntimeSettingsStore, validateRuntimeSettings } from './settings-store.ts';
+export type { StoredSettingsSnapshot } from './settings-store.ts';

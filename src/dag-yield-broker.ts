@@ -5,6 +5,7 @@ import type {
   CompoundPrompt,
   ContextSlice,
   DependencyEdge,
+  MeshRuntimeSettings,
   TaskGraph,
   TaskNode,
 } from '@know-mesh/proto';
@@ -37,15 +38,18 @@ export function computeIntentFingerprint(instruction: string, inputs: ContextSli
 /**
  * Validates that a TaskGraph has <= MAX_DAG_NODES nodes and zero cycles using Kahn's algorithm.
  */
-export function validateTaskDag(graph: TaskGraph): { valid: boolean; topoOrder: string[]; error?: string } {
+export function validateTaskDag(
+  graph: TaskGraph,
+  maxNodes = WireLimits.MAX_DAG_NODES,
+): { valid: boolean; topoOrder: string[]; error?: string } {
   if (!graph.nodes || graph.nodes.length === 0) {
     return { valid: false, topoOrder: [], error: 'TaskGraph must contain at least 1 TaskNode' };
   }
-  if (graph.nodes.length > WireLimits.MAX_DAG_NODES) {
+  if (graph.nodes.length > maxNodes) {
     return {
       valid: false,
       topoOrder: [],
-      error: `TaskGraph node count ${graph.nodes.length} exceeds cap ${WireLimits.MAX_DAG_NODES}`,
+      error: `TaskGraph node count ${graph.nodes.length} exceeds cap ${maxNodes}`,
     };
   }
 
@@ -96,20 +100,29 @@ export function validateTaskDag(graph: TaskGraph): { valid: boolean; topoOrder: 
  * Deterministically decomposes a multi-pillar CompoundPrompt into an atomic 1-pillar-per-node DAG
  * respecting natural producer -> consumer flow: RESEARCH -> CODING / TASKS -> CONTENT.
  */
-export function decomposeCompoundPrompt(compound: CompoundPrompt): TaskGraph {
+export function decomposeCompoundPrompt(
+  compound: CompoundPrompt,
+  dagSettings?: MeshRuntimeSettings['dag'],
+): TaskGraph {
   const graphId = `grp_${crypto.randomBytes(6).toString('hex')}`;
   const mask = compound.pillars_mask >>> 0;
   const nodes: TaskNode[] = [];
   const edges: DependencyEdge[] = [];
+  const defaultFallbacks =
+    dagSettings?.default_fallbacks && dagSettings.default_fallbacks.length > 0
+      ? dagSettings.default_fallbacks
+      : [CapabilityPillar.RESEARCH, CapabilityPillar.CODING];
+  const toolFor = (pillar: CapabilityPillarName, fallbackTool: string): string =>
+    dagSettings?.pillar_default_tools?.[pillar] || fallbackTool;
 
-  const addNode = (id: string, pillar: CapabilityPillarName, directive: string, toolId = 'mesh.read_only') => {
+  const addNode = (id: string, pillar: CapabilityPillarName, directive: string, fallbackTool = 'mesh.read_only') => {
     nodes.push({
       node_id: id,
       pillar,
       instruction: `[${pillar}] ${directive} — Context: ${compound.prompt}`,
-      target_tool_id: toolId,
+      target_tool_id: toolFor(pillar, fallbackTool),
       static_inputs: compound.inputs ?? [],
-      fallbacks: [CapabilityPillar.RESEARCH, CapabilityPillar.CODING],
+      fallbacks: [...defaultFallbacks],
     });
   };
 
@@ -156,8 +169,8 @@ export function decomposeCompoundPrompt(compound: CompoundPrompt): TaskGraph {
     graph_id: graphId,
     nodes,
     edges,
-    deadline_unix_ms: compound.deadline_unix_ms || Date.now() + 120_000,
-    max_hops: 4,
+    deadline_unix_ms: compound.deadline_unix_ms || Date.now() + (dagSettings?.default_deadline_ms ?? 120_000),
+    max_hops: dagSettings?.default_max_hops ?? 4,
     namespace: compound.namespace || 'global',
   };
 }

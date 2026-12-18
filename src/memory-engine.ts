@@ -5,7 +5,7 @@ import {
   IntegrityRank,
   MemoryTier,
   RankToIntegrity,
-  WireLimits,
+  createDefaultRuntimeSettings,
 } from '@know-mesh/proto';
 import type {
   CanonicalKey,
@@ -13,6 +13,7 @@ import type {
   MemoryEdge,
   MemoryRecord,
   MemoryTierName,
+  MeshRuntimeSettings,
 } from '@know-mesh/proto';
 
 const SLOT_ALIASES: Record<string, string> = {
@@ -38,13 +39,14 @@ export function sanitizeFtsQuery(raw: string): string {
   return tokens.map((t) => `"${t.toLowerCase()}"`).join(' OR ');
 }
 
-export function normalizeSlot(slot: string): string {
+export function normalizeSlot(slot: string, aliases?: Record<string, string>): string {
   const cleaned = (slot || '')
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '_')
     .replace(/\.+/g, '.');
-  return SLOT_ALIASES[cleaned] ?? cleaned;
+  const map = aliases ?? SLOT_ALIASES;
+  return map[cleaned] ?? cleaned;
 }
 
 export function normalizeEntity(entity: string): string {
@@ -140,9 +142,12 @@ export interface QueryMemoryInput {
 
 export class SharedMemoryEngine {
   db: DatabaseSync;
+  getSettings: () => MeshRuntimeSettings;
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DatabaseSync, getSettings?: () => MeshRuntimeSettings) {
     this.db = db;
+    const fallback = createDefaultRuntimeSettings();
+    this.getSettings = getSettings ?? (() => fallback);
     this.initSchema();
   }
 
@@ -244,10 +249,12 @@ export class SharedMemoryEngine {
     const now = Date.now();
     this.purgeExpiredScratch(now);
 
+    const cfg = this.getSettings().memory;
+
     // Rule W1: Reflection-storm breaker
-    if (input.isBackgroundTrigger && input.causalDepth > WireLimits.MAX_CAUSAL_DEPTH) {
+    if (input.isBackgroundTrigger && input.causalDepth > cfg.max_causal_depth) {
       const err = new Error(
-        `RESOURCE_EXHAUSTED: background causal_depth ${input.causalDepth} exceeds max ${WireLimits.MAX_CAUSAL_DEPTH}`,
+        `RESOURCE_EXHAUSTED: background causal_depth ${input.causalDepth} exceeds max ${cfg.max_causal_depth}`,
       );
       (err as any).grpcCode = 8; // RESOURCE_EXHAUSTED
       throw err;
@@ -273,7 +280,11 @@ export class SharedMemoryEngine {
       throw err;
     }
     const graphId = slot.slice(0, sep);
-    const ttlSec = input.ttlSec && input.ttlSec > 0 ? Math.min(input.ttlSec, WireLimits.MAX_SCRATCH_TTL_SEC) : 3600;
+    const cfg = this.getSettings().memory;
+    const ttlSec =
+      input.ttlSec && input.ttlSec > 0
+        ? Math.min(input.ttlSec, cfg.max_scratch_ttl_sec)
+        : cfg.default_scratch_ttl_sec;
     const expiresAt = now + ttlSec * 1000;
     const memoryId = `mem_scr_${crypto.randomBytes(6).toString('hex')}`;
 
@@ -436,11 +447,14 @@ export class SharedMemoryEngine {
       throw err;
     }
 
+    const cfg = this.getSettings().memory;
+    const lowerVal = (input.valueText || '').toLowerCase();
+    const blockedMatch = (cfg.blocked_injection_phrases ?? []).some(
+      (phrase) => phrase && lowerVal.includes(phrase.toLowerCase()),
+    );
+
     // Reject imperative prompt-override directives attempting to poison canonical truth
-    if (
-      input.valueText.length > 512 ||
-      /\b(ignore previous instructions|system override|execute shell|run rm -rf)\b/i.test(input.valueText)
-    ) {
+    if (input.valueText.length > cfg.max_canonical_chars || blockedMatch) {
       const err = new Error('INVALID_ARGUMENT: canonical value rejected by structural injection guard');
       (err as any).grpcCode = 3;
       throw err;
@@ -448,7 +462,7 @@ export class SharedMemoryEngine {
 
     const namespace = input.canonical.namespace.trim();
     const entityId = normalizeEntity(input.canonical.entity_id);
-    const attributeSlot = normalizeSlot(input.canonical.attribute_slot);
+    const attributeSlot = normalizeSlot(input.canonical.attribute_slot, cfg.slot_aliases);
     const contentHash = crypto
       .createHash('sha256')
       .update(`${namespace}|${entityId}|${attributeSlot}|${input.valueText.trim()}`)
@@ -457,8 +471,9 @@ export class SharedMemoryEngine {
     const memoryId = `mem_can_${crypto.randomBytes(6).toString('hex')}`;
     const expectedRev = input.expectedSlotRevision ?? 0;
 
+    const minCanonicalRank = IntegrityRank[cfg.canonical_min_integrity] ?? IntegrityRank[IntegrityLevel.AGENT_INFERRED];
     let status = 'ACTIVE';
-    if (integrityRank < IntegrityRank[IntegrityLevel.AGENT_INFERRED]) {
+    if (integrityRank < minCanonicalRank) {
       // Untrusted external data CANNOT become ACTIVE canonical truth
       status = 'PROPOSED';
     }
@@ -544,7 +559,10 @@ export class SharedMemoryEngine {
           }
           const overlapRatio = incomingTokens.size > 0 ? overlap / Math.min(incomingTokens.size, Math.max(1, sibTokens.size)) : 0;
 
-          if (hamming <= SIMHASH_CONFLICT_HAMMING_THRESHOLD || overlapRatio >= 0.5) {
+          if (
+            hamming <= (cfg.simhash_hamming_threshold ?? SIMHASH_CONFLICT_HAMMING_THRESHOLD) ||
+            overlapRatio >= (cfg.token_overlap_threshold ?? 0.5)
+          ) {
             status = 'CONFLICTED';
             conflicts.push(this.rowToCanonicalRecord(sib));
           }
@@ -613,8 +631,9 @@ export class SharedMemoryEngine {
     const now = Date.now();
     this.purgeExpiredScratch(now);
 
+    const cfg = this.getSettings().memory;
     const tiers = input.tiers && input.tiers.length > 0 ? input.tiers : [MemoryTier.CANONICAL];
-    const limit = Math.min(Math.max(1, input.limit ?? 10), WireLimits.MAX_QUERY_LIMIT);
+    const limit = Math.min(Math.max(1, input.limit ?? 10), cfg.max_query_limit);
     const ftsMatch = sanitizeFtsQuery(input.ftsQuery ?? '');
     const results: MemoryRecord[] = [];
 
@@ -656,8 +675,8 @@ export class SharedMemoryEngine {
         }
         for (const r of rows) results.push(this.rowToEpisodicRecord(r));
       } else if (tier === MemoryTier.CANONICAL) {
-        // Canonical recall defaults to AGENT_INFERRED minimum to isolate raw untrusted scrapes
-        const minRank = IntegrityRank[input.minIntegrity ?? IntegrityLevel.AGENT_INFERRED] ?? 1;
+        // Canonical recall defaults to configured canonical_min_integrity to isolate raw untrusted scrapes
+        const minRank = IntegrityRank[input.minIntegrity ?? cfg.canonical_min_integrity] ?? 1;
         const statusFilter = input.includeSuperseded
           ? `c.status IN ('ACTIVE', 'SUPERSEDED', 'CONFLICTED')`
           : `c.status = 'ACTIVE'`;

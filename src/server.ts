@@ -25,9 +25,10 @@ import type {
 import { ArtifactCasStore } from './cas-store.ts';
 import { LeaseFenceAndWal } from './lease-fence.ts';
 import { SharedMemoryEngine } from './memory-engine.ts';
-import { DifcSecurityEngine, scrubSecrets } from './difc-security.ts';
+import { DifcSecurityEngine } from './difc-security.ts';
 import type { PendingApprovalTicket } from './difc-security.ts';
 import { BanditUtilityRouter } from './bandit-router.ts';
+import { RuntimeSettingsStore } from './settings-store.ts';
 import {
   DeadlockAndYieldBroker,
   computeIntentFingerprint,
@@ -38,6 +39,7 @@ import {
 export interface ControlPlaneServerOptions {
   dbPath?: string; // ':memory:' or file path
   casDir?: string;
+  settingsFilePath?: string;
   sharedSecret?: string;
   tcpAddress?: string; // e.g., '0.0.0.0:50051' or '127.0.0.1:0'
   udsPath?: string; // e.g., '/tmp/km-dev/control.sock'
@@ -76,6 +78,7 @@ interface GraphRunState {
 
 export class ControlPlaneServer {
   db: DatabaseSync;
+  settingsStore: RuntimeSettingsStore;
   cas: ArtifactCasStore;
   leaseWal: LeaseFenceAndWal;
   memory: SharedMemoryEngine;
@@ -107,16 +110,31 @@ export class ControlPlaneServer {
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
 
+    this.settingsStore = new RuntimeSettingsStore(this.db, options.settingsFilePath);
+    const getSettings = () => this.settingsStore.get();
+
     const casDir = options.casDir ?? path.join('/tmp', `km-cas-${crypto.randomBytes(4).toString('hex')}`);
-    this.cas = new ArtifactCasStore(casDir);
+    this.cas = new ArtifactCasStore(casDir, getSettings);
     this.leaseWal = new LeaseFenceAndWal(this.db);
-    this.memory = new SharedMemoryEngine(this.db);
+    this.memory = new SharedMemoryEngine(this.db, getSettings);
     this.security = new DifcSecurityEngine(options.sharedSecret ?? 'know-mesh-dev-secret', {
       db: this.db,
       keyDir: dbPath !== ':memory:' ? path.dirname(path.resolve(dbPath)) : undefined,
+      getSettings,
     });
-    this.router = new BanditUtilityRouter();
+    this.router = new BanditUtilityRouter(getSettings);
     this.broker = new DeadlockAndYieldBroker();
+
+    this.settingsStore.onChange((snap) => {
+      this.security.syncToolPolicies();
+      this.emitAudit(
+        'SETTINGS',
+        snap.updated_by || 'admin',
+        '',
+        `Runtime settings updated (v${snap.version}, protocol=${snap.settings.routing.protocol})`,
+        { version: snap.version, protocol: snap.settings.routing.protocol },
+      );
+    });
 
     this.activeStreams = new Map();
     this.graphs = new Map();
@@ -152,7 +170,8 @@ export class ControlPlaneServer {
       json_meta: JSON.stringify(meta),
     };
     this.auditHistory.push(evt);
-    if (this.auditHistory.length > 500) this.auditHistory.shift();
+    const limit = this.settingsStore.get().transport.audit_history_limit || 500;
+    while (this.auditHistory.length > limit) this.auditHistory.shift();
 
     for (const w of this.watchers) {
       if (!w.filterGraphId || w.filterGraphId === graphId) {
@@ -190,6 +209,9 @@ export class ControlPlaneServer {
       ListApprovalTickets: (call: any, cb: any) => this.handleListApprovalTickets(call, cb),
       GrantStepUpApproval: (call: any, cb: any) => this.handleGrantStepUpApproval(call, cb),
       WatchMeshEvents: (call: any) => this.handleWatchMeshEvents(call),
+      GetRuntimeSettings: (call: any, cb: any) => this.handleGetRuntimeSettings(call, cb),
+      UpdateRuntimeSettings: (call: any, cb: any) => this.handleUpdateRuntimeSettings(call, cb),
+      ResetRuntimeSettings: (call: any, cb: any) => this.handleResetRuntimeSettings(call, cb),
     });
   }
 
@@ -336,13 +358,14 @@ export class ControlPlaneServer {
 
     this.emitAudit('TRANSPORT', req.plugin_id, '', `Handshake OK (lease_epoch=${lease.lease_epoch}, local_cas=${req.supports_local_cas})`);
 
+    const transportCfg = this.settingsStore.get().transport;
     cb(null, {
       session_id: lease.session_id,
       lease_epoch: lease.lease_epoch,
       server_last_acked_seq_no: lease.last_acked_seq_no,
       local_cas_dir: req.supports_local_cas ? this.cas.casDir : '',
-      heartbeat_interval_sec: WireLimits.HEARTBEAT_INTERVAL_SEC,
-      rotate_stream_after_sec: WireLimits.STREAM_ROTATE_AFTER_SEC,
+      heartbeat_interval_sec: transportCfg.heartbeat_interval_sec,
+      rotate_stream_after_sec: transportCfg.stream_rotate_after_sec,
       public_approval_key_pem: this.security.publicKeyPem,
     });
   }
@@ -352,13 +375,14 @@ export class ControlPlaneServer {
     let boundEpoch = 0;
 
     call.on('data', (frame: any) => {
+      const transportCfg = this.settingsStore.get().transport;
       const approxSize = Buffer.byteLength(JSON.stringify(frame), 'utf8');
-      if (approxSize > WireLimits.MAX_CONTROL_FRAME_BYTES) {
+      if (approxSize > transportCfg.max_control_frame_bytes) {
         call.write({
           lease_epoch: frame.lease_epoch || 0,
           error: {
             code: 'FRAME_TOO_LARGE',
-            message: `Control frame ${approxSize} bytes exceeds 64 KiB cap; use ArtifactCasService`,
+            message: `Control frame ${approxSize} bytes exceeds ${transportCfg.max_control_frame_bytes}-byte cap; use ArtifactCasService`,
             attempt_id: '',
           },
         });
@@ -387,9 +411,9 @@ export class ControlPlaneServer {
           plugin_id: pluginId,
           lease_epoch: epoch,
           call,
-          receive_credits: 8,
+          receive_credits: transportCfg.default_receive_credits || 8,
         };
-        // 25s application DATA-frame heartbeat preventing proxy idle kill & ENHANCE_YOUR_CALM
+        // Application DATA-frame heartbeat preventing proxy idle kill & ENHANCE_YOUR_CALM
         let tick = 0;
         rec.heartbeatTimer = setInterval(() => {
           tick += 1;
@@ -401,10 +425,10 @@ export class ControlPlaneServer {
           } catch {
             // ignore
           }
-        }, WireLimits.HEARTBEAT_INTERVAL_SEC * 1000);
+        }, transportCfg.heartbeat_interval_sec * 1000);
         rec.heartbeatTimer.unref?.();
 
-        // 15m proactive graceful stream rotation
+        // Proactive graceful stream rotation
         rec.rotateTimer = setTimeout(() => {
           try {
             call.write({
@@ -414,7 +438,7 @@ export class ControlPlaneServer {
           } catch {
             // ignore
           }
-        }, WireLimits.STREAM_ROTATE_AFTER_SEC * 1000);
+        }, transportCfg.stream_rotate_after_sec * 1000);
         rec.rotateTimer.unref?.();
 
         this.activeStreams.set(pluginId, rec);
@@ -489,9 +513,10 @@ export class ControlPlaneServer {
     const callerPlugin = req.caller_plugin_id || 'user-cli';
     const callerTurnId = req.caller_turn_id || `turn_${crypto.randomBytes(5).toString('hex')}`;
 
+    const dagCfg = this.settingsStore.get().dag;
     let graph: TaskGraph;
     if (req.compound) {
-      graph = decomposeCompoundPrompt(req.compound);
+      graph = decomposeCompoundPrompt(req.compound, dagCfg);
     } else if (req.graph) {
       graph = req.graph;
       if (!graph.graph_id) graph.graph_id = `grp_${crypto.randomBytes(6).toString('hex')}`;
@@ -499,7 +524,7 @@ export class ControlPlaneServer {
       return cb({ code: grpc.status.INVALID_ARGUMENT, message: 'SubmitTaskGraph requires graph or compound' });
     }
 
-    const validation = validateTaskDag(graph);
+    const validation = validateTaskDag(graph, dagCfg.max_dag_nodes);
     if (!validation.valid) {
       return cb({ code: grpc.status.INVALID_ARGUMENT, message: validation.error });
     }
@@ -510,7 +535,7 @@ export class ControlPlaneServer {
 
     for (const node of graph.nodes) {
       // DLP scrub node instruction before dispatch
-      const { cleanText, redactedCount } = scrubSecrets(node.instruction || '');
+      const { cleanText, redactedCount } = this.security.scrub(node.instruction || '');
       if (redactedCount > 0) {
         node.instruction = cleanText;
         this.emitAudit('DIFC', callerPlugin, graph.graph_id, `DLP redacted ${redactedCount} secret(s) in node ${node.node_id}`);
@@ -577,13 +602,14 @@ export class ControlPlaneServer {
   }
 
   private resolveNodeCandidate(node: TaskNode, excludePlugins?: Set<string>) {
+    const allowOffline = this.settingsStore.get().routing.allow_offline_wal_queueing;
     let candidate = this.router.selectBest({
       pillar: node.pillar,
       reqFeatures: node.req_features,
       optFeatures: node.opt_features,
       explicitPluginId: node.explicit_plugin_id || undefined,
       excludePlugins,
-      allowOffline: true, // Durable WAL outbox supports sleeping 24/7 cloud agents
+      allowOffline,
     });
 
     if (!candidate && node.fallbacks && node.fallbacks.length > 0) {
@@ -593,7 +619,7 @@ export class ControlPlaneServer {
           reqFeatures: 0,
           optFeatures: node.opt_features,
           excludePlugins,
-          allowOffline: true,
+          allowOffline,
         });
         if (candidate) break;
       }
@@ -905,6 +931,7 @@ export class ControlPlaneServer {
       const inheritedIntegrity = RankToIntegrity[callerTurn.integrity_rank] ?? IntegrityLevel.AGENT_INFERRED;
       this.security.getOrCreateTurn(turnId, candidate.plugin_id, inheritedIntegrity, callerTurn.conf_mask);
 
+      const dagCfg = this.settingsStore.get().dag;
       const intentFp = computeIntentFingerprint(node.instruction, inputs);
       const dispatch: TaskDispatch = {
         seq_no: 0,
@@ -920,9 +947,9 @@ export class ControlPlaneServer {
         call_stack: [{ plugin_id: candidate.plugin_id, pillar: node.pillar, intent_fingerprint: intentFp }],
         inherited_integrity: inheritedIntegrity,
         inherited_conf_mask: callerTurn.conf_mask,
-        remaining_hops: state.graph.max_hops || 4,
-        remaining_clarify_rounds: 2,
-        deadline_unix_ms: state.graph.deadline_unix_ms || Date.now() + 120_000,
+        remaining_hops: state.graph.max_hops || dagCfg.default_max_hops,
+        remaining_clarify_rounds: dagCfg.default_clarify_rounds,
+        deadline_unix_ms: state.graph.deadline_unix_ms || Date.now() + dagCfg.default_deadline_ms,
         target_tool_id: node.target_tool_id || 'mesh.read_only',
       };
 
@@ -940,7 +967,7 @@ export class ControlPlaneServer {
         pillar: node.pillar,
         turn_id: turnId,
         slot_held: true,
-        remaining_clarify_rounds: 2,
+        remaining_clarify_rounds: dagCfg.default_clarify_rounds,
         started_at_ms: Date.now(),
         deadline_unix_ms: dispatch.deadline_unix_ms,
       });
@@ -989,7 +1016,7 @@ export class ControlPlaneServer {
           pillar: q.target_pillar,
           depth: 1,
           excludePlugins: new Set([pluginId]),
-          allowOffline: true,
+          allowOffline: this.settingsStore.get().routing.allow_offline_wal_queueing,
         });
         targetPluginId = cand?.plugin_id ?? '';
       }
@@ -1070,7 +1097,7 @@ export class ControlPlaneServer {
         childGraph.deadline_unix_ms = Date.now() + 60_000;
       }
 
-      const validation = validateTaskDag(childGraph);
+      const validation = validateTaskDag(childGraph, this.settingsStore.get().dag.max_dag_nodes);
       if (!validation.valid) {
         const s = this.activeStreams.get(pluginId);
         s?.call.write({
@@ -1226,9 +1253,10 @@ export class ControlPlaneServer {
     try {
       const req = call.request;
       const buf = this.cas.get(req.sha256_hex, req.selector || undefined);
+      const chunkSize = this.settingsStore.get().transport.max_data_chunk_bytes || WireLimits.MAX_DATA_CHUNK_BYTES;
       let offset = Number(req.offset || 0);
       while (offset < buf.length) {
-        const end = Math.min(buf.length, offset + WireLimits.MAX_DATA_CHUNK_BYTES);
+        const end = Math.min(buf.length, offset + chunkSize);
         call.write({
           sha256_hex: req.sha256_hex,
           offset,
@@ -1249,7 +1277,7 @@ export class ControlPlaneServer {
       if (req.plugin_id && this.security.pluginNamespaces.has(req.plugin_id)) {
         this.security.assertNamespaceAllowed(req.plugin_id, ns);
       }
-      const { cleanText, redactedCount } = scrubSecrets(req.value_text || '');
+      const { cleanText, redactedCount } = this.security.scrub(req.value_text || '');
       const prov = this.security.computeWriteProvenance(
         req.turn_id || `turn_${req.plugin_id}`,
         req.plugin_id || 'anonymous',
@@ -1434,6 +1462,47 @@ export class ControlPlaneServer {
     } catch (err: any) {
       cb({ code: err.grpcCode ?? grpc.status.PERMISSION_DENIED, message: err.message });
     }
+  }
+
+  private handleGetRuntimeSettings(_call: any, cb: any): void {
+    const snap = this.settingsStore.getSnapshot();
+    cb(null, {
+      settings_json: JSON.stringify(snap.settings),
+      version: snap.version,
+      updated_at_ms: snap.updated_at_ms,
+      updated_by: snap.updated_by,
+    });
+  }
+
+  private handleUpdateRuntimeSettings(call: any, cb: any): void {
+    const req = call.request;
+    try {
+      const patch = JSON.parse(req.settings_json || '{}');
+      const snap = this.settingsStore.update(
+        patch,
+        req.actor || 'grpc-admin',
+        req.merge !== false,
+      );
+      cb(null, {
+        settings_json: JSON.stringify(snap.settings),
+        version: snap.version,
+        updated_at_ms: snap.updated_at_ms,
+        updated_by: snap.updated_by,
+      });
+    } catch (err: any) {
+      cb({ code: grpc.status.INVALID_ARGUMENT, message: err.message });
+    }
+  }
+
+  private handleResetRuntimeSettings(call: any, cb: any): void {
+    const req = call.request;
+    const snap = this.settingsStore.reset(req?.actor || 'grpc-admin');
+    cb(null, {
+      settings_json: JSON.stringify(snap.settings),
+      version: snap.version,
+      updated_at_ms: snap.updated_at_ms,
+      updated_by: snap.updated_by,
+    });
   }
 
   private handleWatchMeshEvents(call: grpc.ServerWritableStream<any, any>): void {

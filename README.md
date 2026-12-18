@@ -10,3 +10,4 @@
 5. [05-BANDIT-UTILITY-ROUTER.md](./docs/05-BANDIT-UTILITY-ROUTER.md) — Discounted Beta-Bernoulli Bandit + Little's Law Queueing Router & Circuit Breaker
 6. [06-DAG-SCHEDULER-AND-YIELD-BROKER.md](./docs/06-DAG-SCHEDULER-AND-YIELD-BROKER.md) — Kahn's DAG Validator, Compound Decomposer, `TaskYield`/`TaskResume` & Global Wait-For Graph
 7. [07-CONTROL-PLANE-SERVER.md](./docs/07-CONTROL-PLANE-SERVER.md) — Unified Pure-gRPC Server (TCP/mTLS + UDS)
+8. [08-RUNTIME-SETTINGS-AND-ROUTING-PROTOCOLS.md](./docs/08-RUNTIME-SETTINGS-AND-ROUTING-PROTOCOLS.md) — Persistent SQLite Runtime Settings, 5 Hot-Swappable Routing Protocols & Zero-Hardcoding Controls
